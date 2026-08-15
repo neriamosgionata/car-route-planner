@@ -1,0 +1,190 @@
+package com.mg4.routeplanner.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.mg4.routeplanner.RouteState
+import com.mg4.routeplanner.data.CalibrationStore
+import com.mg4.routeplanner.data.VehicleProfile
+import com.mg4.routeplanner.data.VehicleRegistry
+import com.mg4.routeplanner.data.net.ElevationClient
+import com.mg4.routeplanner.data.net.Geocoder
+import com.mg4.routeplanner.data.net.NetClient
+import com.mg4.routeplanner.data.net.OcmClient
+import com.mg4.routeplanner.data.net.OsrmClient
+import com.mg4.routeplanner.data.net.WeatherClient
+import com.mg4.routeplanner.route.PlanResult
+import com.mg4.routeplanner.route.RoutePlanner
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class PlanViewModel(app: Application) : AndroidViewModel(app) {
+
+    data class UiState(
+        val vehicle: VehicleProfile = VehicleRegistry.default,
+        val startLat: String = "",
+        val startLon: String = "",
+        val startLabel: String = "",
+        val endLat: String = "",
+        val endLon: String = "",
+        val endLabel: String = "",
+        val startSoc: Float = 1.0f,
+        val maxChargeSoc: Float = 0.80f,
+        val arrivalBufferSoc: Float = 0.10f,
+        val plan: PlanResult? = null,
+        val error: String? = null,
+        val busy: Boolean = false,
+    )
+
+    private val _state = MutableStateFlow(UiState())
+    val state: StateFlow<UiState> = _state.asStateFlow()
+
+    private val calibration = CalibrationStore(app)
+
+    fun setVehicle(id: String) {
+        RouteState.vehicleId = id
+        _state.value = _state.value.copy(vehicle = VehicleRegistry.byId(id))
+    }
+
+    private data class PlanRequest(
+        val startLat: Double,
+        val startLon: Double,
+        val endLat: Double,
+        val endLon: Double,
+        val startSoc: Float,
+        val maxChargeSoc: Float,
+        val arrivalBufferSoc: Float,
+    )
+
+    private fun clearPlanState() {
+        RouteState.plan = null
+        RouteState.navigating = false
+    }
+
+    fun setStart(lat: String, lon: String, label: String = "") {
+        _state.value = _state.value.copy(
+            startLat = lat, startLon = lon, startLabel = label, error = null, plan = null
+        )
+        clearPlanState()
+    }
+
+    fun setEnd(lat: String, lon: String, label: String = "") {
+        _state.value = _state.value.copy(
+            endLat = lat, endLon = lon, endLabel = label, error = null, plan = null
+        )
+        clearPlanState()
+    }
+
+    fun swapStartEnd() {
+        val s = _state.value
+        _state.value = s.copy(
+            startLat = s.endLat, startLon = s.endLon, startLabel = s.endLabel,
+            endLat = s.startLat, endLon = s.startLon, endLabel = s.startLabel,
+            plan = null,
+        )
+        clearPlanState()
+    }
+
+    /** OSM place search (Nominatim); debounce in the UI. */
+    suspend fun geocode(query: String): List<Geocoder.Place> = withContext(Dispatchers.IO) {
+        Geocoder(NetClient()).search(query)
+    }
+
+    /** fast chargers near a point (used by the map charger layer) */
+    suspend fun fetchChargers(lat: Double, lon: Double, radiusKm: Double): List<com.mg4.routeplanner.data.net.OcmClient.Charger> =
+        withContext(Dispatchers.IO) {
+            OcmClient(
+                NetClient(),
+                com.mg4.routeplanner.data.EnvStore.get(com.mg4.routeplanner.data.EnvStore.KEY_OCM_API_KEY)
+            ).nearby(lat, lon, radiusKm)
+        }
+
+    fun setStartSoc(soc: Float) {
+        _state.value = _state.value.copy(startSoc = soc)
+    }
+
+    fun setMaxChargeSoc(v: Float) {
+        _state.value = _state.value.copy(maxChargeSoc = v)
+    }
+
+    fun setArrivalBufferSoc(v: Float) {
+        _state.value = _state.value.copy(arrivalBufferSoc = v)
+    }
+
+    fun clearRoute() {
+        _state.value = _state.value.copy(plan = null)
+        clearPlanState()
+    }
+
+    fun plan() {
+        val s = _state.value
+        val startLat = s.startLat.toDoubleOrNull()
+        val startLon = s.startLon.toDoubleOrNull()
+        val endLat = s.endLat.toDoubleOrNull()
+        val endLon = s.endLon.toDoubleOrNull()
+        if (startLat == null || startLon == null || endLat == null || endLon == null) {
+            _state.value = s.copy(error = "Start and destination must be valid lat,lon numbers")
+            return
+        }
+        if (s.startSoc <= 0f) {
+            _state.value = s.copy(error = "Start SoC must be > 0%")
+            return
+        }
+        _state.value = s.copy(busy = true, error = null)
+        // snapshot the requested inputs; drop the result if the user edits them mid-plan
+        val requested = PlanRequest(
+            startLat, startLon, endLat, endLon,
+            s.startSoc, s.maxChargeSoc, s.arrivalBufferSoc,
+        )
+        viewModelScope.launch {
+            try {
+                val net = NetClient()
+                val planner = RoutePlanner(
+                    vehicle = s.vehicle,
+                    calibration = calibration,
+                    osrm = OsrmClient(net),
+                    elevation = ElevationClient(net),
+                    weatherClient = WeatherClient(net),
+                    ocm = OcmClient(net, com.mg4.routeplanner.data.EnvStore.get(
+                        com.mg4.routeplanner.data.EnvStore.KEY_OCM_API_KEY
+                    )),
+                )
+                val result = withContext(Dispatchers.IO) {
+                    planner.plan(
+                        startLat, startLon, endLat, endLon, s.startSoc.toDouble(),
+                        maxChargeSoc = s.maxChargeSoc.toDouble(),
+                        arrivalBufferSoc = s.arrivalBufferSoc.toDouble(),
+                    )
+                }
+                val now = _state.value
+                val stale = now.startLat.toDoubleOrNull() != requested.startLat ||
+                    now.startLon.toDoubleOrNull() != requested.startLon ||
+                    now.endLat.toDoubleOrNull() != requested.endLat ||
+                    now.endLon.toDoubleOrNull() != requested.endLon ||
+                    now.startSoc != requested.startSoc ||
+                    now.maxChargeSoc != requested.maxChargeSoc ||
+                    now.arrivalBufferSoc != requested.arrivalBufferSoc
+                if (stale) {
+                    // inputs changed mid-plan: discard the result but release the spinner
+                    _state.value = _state.value.copy(busy = false)
+                    return@launch
+                }
+                RouteState.plan = result
+                _state.value = _state.value.copy(busy = false, plan = result)
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(
+                    busy = false,
+                    error = e.message ?: e.javaClass.simpleName,
+                )
+            }
+        }
+    }
+
+    companion object {
+        // API keys are configured via the Config tab (EnvStore), no code changes needed.
+    }
+}

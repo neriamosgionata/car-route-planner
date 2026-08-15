@@ -1,0 +1,79 @@
+package com.mg4.routeplanner.obd
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Live OBD readings shared between service and UI.
+ */
+object ObdState {
+
+    data class Readings(
+        val connected: Boolean = false,
+        val deviceName: String = "",
+        val soc: Double? = null,
+        val speedKmh: Double? = null,
+        val hvVoltageV: Double? = null,
+        val hvCurrentA: Double? = null,
+        val batteryTempC: Double? = null,
+        val voltage12v: Double? = null,
+        val lastUpdateMs: Long = 0,
+    )
+
+    private val _readings = MutableStateFlow(Readings())
+    val readings: StateFlow<Readings> = _readings.asStateFlow()
+
+    /** start-of-trip SoC captured when navigation begins */
+    private val _tripStartSoc = MutableStateFlow<Double?>(null)
+    val tripStartSoc: StateFlow<Double?> = _tripStartSoc.asStateFlow()
+
+    /** true if the SoC rose mid-trip (charging stop) — calibration only valid for one continuous drive */
+    @Volatile
+    var tripSawCharge: Boolean = false
+
+    fun update(block: (Readings) -> Readings) {
+        _readings.value = block(_readings.value)
+    }
+
+    fun setConnected(connected: Boolean, deviceName: String = "") {
+        _readings.value = if (connected) {
+            _readings.value.copy(
+                connected = true,
+                deviceName = deviceName,
+                lastUpdateMs = System.currentTimeMillis(),
+            )
+        } else {
+            // drop stale readings so the UI never shows dead data as live
+            Readings(connected = false)
+        }
+    }
+
+    fun resetTripSoc() {
+        _tripStartSoc.value = null
+        tripSawCharge = false
+    }
+
+    fun markTripStart() {
+        val soc = _readings.value.soc
+        if (soc != null) _tripStartSoc.value = soc
+    }
+
+    /** current SoC drop of the active trip (fraction), or null */
+    fun tripSocDropFraction(): Double? {
+        val start = _tripStartSoc.value ?: return null
+        val now = _readings.value.soc ?: return null
+        return ((start - now) / 100.0).takeIf { it > 0.001 }
+    }
+
+    /** set to true to ask the service to test all PIDs once (results in pidTestResults) */
+    @Volatile
+    var pidTestRequested: Boolean = false
+
+    private val _pidTestResults = MutableStateFlow<Map<String, String>?>(null)
+    val pidTestResults: StateFlow<Map<String, String>?> = _pidTestResults.asStateFlow()
+
+    fun publishPidTest(results: Map<String, String>) {
+        _pidTestResults.value = results
+    }
+}

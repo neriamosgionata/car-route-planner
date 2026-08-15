@@ -1,0 +1,72 @@
+package com.mg4.routeplanner.data.net
+
+/**
+ * OSRM routing (public demo server by default, ~250 req/min free).
+ * Base URL is configurable via env var OSRM_BASE_URL (self-hosted engines).
+ */
+class OsrmClient(
+    private val net: NetClient,
+    baseUrl: String = com.mg4.routeplanner.data.EnvStore.get(
+        com.mg4.routeplanner.data.EnvStore.KEY_OSRM_BASE_URL
+    ),
+) {
+    private val base = baseUrl.trimEnd('/')
+
+    suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute {
+        val url = "$base/route/v1/car/" +
+            "$startLon,$startLat;$endLon,$endLat" +
+            "?overview=full&geometries=polyline6&steps=true&annotations=false"
+        val resp = net.getJson(url, OsrmResponse.serializer())
+        if (resp.code != "Ok" || resp.routes.isEmpty()) {
+            throw IllegalStateException("OSRM error: ${resp.code} ${resp.message.orEmpty()}")
+        }
+        return resp.routes.first()
+    }
+}
+
+/**
+ * Open-Meteo elevation (free, no key).
+ */
+class ElevationClient(private val net: NetClient) {
+
+    /** number of 429/5xx retries with backoff before giving up */
+    private val maxRetries = 2
+
+    suspend fun elevations(points: List<Pair<Double, Double>>): List<Double> {
+        val out = ArrayList<Double>(points.size)
+        for (chunk in points.chunked(100)) {
+            var attempt = 0
+            while (true) {
+                try {
+                    val lats = chunk.joinToString(",") { it.first.toString() }
+                    val lons = chunk.joinToString(",") { it.second.toString() }
+                    val url = "https://api.open-meteo.com/v1/elevation?latitude=$lats&longitude=$lons"
+                    val resp = net.getJson(url, ElevationResponse.serializer())
+                    if (resp.error) throw IllegalStateException("Elevation error: ${resp.reason}")
+                    out.addAll(resp.elevation)
+                    break
+                } catch (e: IllegalStateException) {
+                    if (e.message?.contains("HTTP 429") == true || e.message?.contains("HTTP 5") == true) {
+                        if (++attempt >= maxRetries) throw e
+                        kotlinx.coroutines.delay(1500L * attempt)
+                    } else {
+                        throw e
+                    }
+                }
+            }
+        }
+        return out
+    }
+}
+
+/**
+ * Open-Meteo current weather (free, no key).
+ */
+class WeatherClient(private val net: NetClient) {
+
+    suspend fun current(lat: Double, lon: Double): WeatherResponse {
+        val url = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+            "&current=temperature_2m,wind_speed_10m&forecast_days=1"
+        return net.getJson(url, WeatherResponse.serializer())
+    }
+}
