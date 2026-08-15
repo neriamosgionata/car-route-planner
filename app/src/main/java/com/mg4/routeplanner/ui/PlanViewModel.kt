@@ -174,6 +174,9 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
                 RouteState.plan = result
+                // remember the charging settings for background re-plans while navigating
+                RouteState.maxChargeSoc = requested.maxChargeSoc.toDouble()
+                RouteState.arrivalBufferSoc = requested.arrivalBufferSoc.toDouble()
                 _state.value = _state.value.copy(busy = false, plan = result)
             } catch (e: Exception) {
                 _state.value = _state.value.copy(

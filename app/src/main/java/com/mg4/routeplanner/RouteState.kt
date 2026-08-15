@@ -15,4 +15,11 @@ object RouteState {
 
     @Volatile
     var navigating: Boolean = false
+
+    /** charging settings of the active plan (used by background re-plans) */
+    @Volatile
+    var maxChargeSoc: Double = 0.80
+
+    @Volatile
+    var arrivalBufferSoc: Double = 0.10
 }

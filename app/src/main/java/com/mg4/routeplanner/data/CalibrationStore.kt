@@ -20,6 +20,22 @@ class CalibrationStore(context: Context) {
         prefs.getFloat("bias_$vehicleId", 1.0f).toDouble()
 
     /**
+     * User-set "my typical consumption" in kWh/100 km, or null = use the
+     * physics model as-is. The model is scaled so its flat-90 prediction
+     * matches this target; OBD-learned bias refines on top of it.
+     */
+    fun typicalConsumptionKwhPer100km(vehicleId: String): Double? =
+        prefs.getFloat("typical_$vehicleId", -1f).takeIf { it > 0f }?.toDouble()
+
+    fun setTypicalConsumption(vehicleId: String, value: Double?) {
+        if (value == null) {
+            prefs.edit().remove("typical_$vehicleId").apply()
+        } else {
+            prefs.edit().putFloat("typical_$vehicleId", value.toFloat()).apply()
+        }
+    }
+
+    /**
      * Feed back an observed trip: predictedKwh vs actualKwh.
      * bias_new = bias * (1 - alpha) + alpha * (actual / predicted)
      */

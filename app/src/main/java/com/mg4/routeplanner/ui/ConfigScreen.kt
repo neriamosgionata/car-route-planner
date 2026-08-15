@@ -18,6 +18,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.mg4.routeplanner.data.EnvStore
 import com.mg4.routeplanner.data.EnvStore.EnvVar
@@ -77,6 +78,57 @@ fun ConfigScreen() {
         }
 
         savedMessage?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+
+        TypicalConsumptionSection()
+    }
+}
+
+/**
+ * "My typical consumption" (kWh/100 km): scales the physics model so its
+ * flat-90 prediction matches the user's real-world number. OBD-learned bias
+ * refines on top. Stored per vehicle.
+ */
+@Composable
+private fun TypicalConsumptionSection() {
+    val context = LocalContext.current
+    val cal = remember { com.mg4.routeplanner.data.CalibrationStore(context) }
+    val vehicle = com.mg4.routeplanner.data.VehicleRegistry.byId(com.mg4.routeplanner.RouteState.vehicleId)
+    val model = remember { com.mg4.routeplanner.data.ConsumptionModel(vehicle, cal) }
+    val reference = remember { model.referenceKwhPer100km() }
+    var typical by remember { mutableStateOf(cal.typicalConsumptionKwhPer100km(vehicle.id)) }
+    val sliderValue = (typical ?: reference).toFloat()
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("My typical consumption", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "Sets the model's baseline: your real-world kWh/100 km at reference speed " +
+                "(90 km/h flat). Elevation, wind and temperature still apply on top. " +
+                "Leave on auto to use the physics model; OBD-learned bias refines either way.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            if (typical != null) "%.1f kWh/100 km (model predicts %.1f)".format(typical!!, reference)
+            else "Auto — model predicts %.1f kWh/100 km".format(reference),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        androidx.compose.material3.Slider(
+            value = sliderValue.coerceIn(10f, 25f),
+            onValueChange = {
+                typical = it.toDouble()
+                cal.setTypicalConsumption(vehicle.id, it.toDouble())
+            },
+            valueRange = 10f..25f,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedButton(
+            onClick = {
+                typical = null
+                cal.setTypicalConsumption(vehicle.id, null)
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Use model default (auto)")
+        }
     }
 }
 

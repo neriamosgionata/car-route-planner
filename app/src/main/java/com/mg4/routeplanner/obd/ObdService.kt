@@ -12,6 +12,16 @@ import android.content.pm.PackageManager
 import android.os.IBinder
 import androidx.core.content.ContextCompat
 import com.mg4.routeplanner.RouteState
+import com.mg4.routeplanner.data.CalibrationStore
+import com.mg4.routeplanner.data.EnvStore
+import com.mg4.routeplanner.data.VehicleRegistry
+import com.mg4.routeplanner.data.net.ElevationClient
+import com.mg4.routeplanner.data.net.NetClient
+import com.mg4.routeplanner.data.net.OcmClient
+import com.mg4.routeplanner.data.net.OsrmClient
+import com.mg4.routeplanner.data.net.WeatherClient
+import com.mg4.routeplanner.route.LiveProjection
+import com.mg4.routeplanner.route.RoutePlanner
 import com.mg4.routeplanner.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,6 +31,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 /**
  * Foreground service polling OBD PIDs at ~1 Hz while connected.
@@ -30,6 +41,12 @@ class ObdService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
     private var elm: Elm327? = null
+    private val calibration = CalibrationStore(this)
+
+    /** background re-plan bookkeeping (non-interrupting; runs while navigating) */
+    private var replanning = false
+    private var lastReplanKm = 0.0
+    private var lastReplanMs = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -88,7 +105,9 @@ class ObdService : Service() {
     private suspend fun poll(e: Elm327) {
         var consecutiveFailures = 0
         var wasNavigating = false
+        var lastTickMs = System.currentTimeMillis()
         while (e.isConnected) {
+            val tickStart = System.currentTimeMillis()
             val soc = e.readPid(ObdPid.SOC_MG4_A)
                 ?: e.readPid(ObdPid.SOC_MG4_B)
                 ?: e.readPid(ObdPid.SOC_MG4_C)
@@ -147,6 +166,9 @@ class ObdService : Service() {
             val navigating = RouteState.navigating
             if (navigating && !wasNavigating) {
                 ObdState.resetTripSoc()
+                ObdState.resetTripDistance()
+                lastReplanKm = 0.0
+                lastReplanMs = 0L
             }
             if (navigating && ObdState.tripStartSoc.value == null) {
                 ObdState.markTripStart()
@@ -160,8 +182,112 @@ class ObdService : Service() {
                 ObdState.resetTripSoc()
                 ObdState.markTripStart()
             }
+            // real poll interval: PID reads + delay(1000) make the tick ~1.5-2.5 s,
+            // so distance/avg-speed must use the measured dt, not a fixed 1 s
+            val dtSec = ((tickStart - lastTickMs) / 1000.0).coerceIn(0.5, 3.0)
+            lastTickMs = tickStart
+            if (speed != null) ObdState.accumulateTrip(speed, dtSec)
+
+            // live projection: rewrite the remaining plan from real car data
+            if (navigating && tripStart != null && soc != null) {
+                val plan = RouteState.plan
+                if (plan != null) {
+                    val projected = LiveProjection.project(
+                        plan,
+                        VehicleRegistry.byId(RouteState.vehicleId),
+                        calibration,
+                        soc,
+                        tripStart,
+                        ObdState.tripAnchorKm,
+                        ObdState.tripKmDriven,
+                        ObdState.tripAvgSpeedKmh,
+                    )
+                    if (projected != null) {
+                        ObdState.lastLiveFactor = LiveProjection.liveFactor(
+                            plan, tripStart, ObdState.tripAnchorKm, ObdState.tripKmDriven, soc
+                        )
+                        // identity guard: don't overwrite a plan the phone just re-planned
+                        if (RouteState.plan === plan &&
+                            abs(projected.arrivalSoc - plan.arrivalSoc) > 0.004
+                        ) {
+                            RouteState.plan = projected
+                        }
+                    }
+                }
+            }
+
+            // background re-plan: every 50 km driven or 30 min, non-interrupting
+            if (navigating && RouteState.plan != null && !replanning) {
+                val kmSince = ObdState.tripKmDriven - lastReplanKm
+                val minSince = (System.currentTimeMillis() - lastReplanMs) / 60000.0
+                if (kmSince >= REPLAN_EVERY_KM || (lastReplanKm > 0.0 && minSince >= REPLAN_EVERY_MIN)) {
+                    triggerReplan(soc)
+                }
+            }
             wasNavigating = navigating
             delay(1000)
+        }
+    }
+
+    /**
+     * Full re-plan in the background, non-interrupting: the current plan stays
+     * active until the new one is ready, then it is swapped atomically.
+     * Uses the current position (from the plan's own geometry at the driven
+     * distance), the live SoC and the live consumption factor.
+     */
+    private fun triggerReplan(liveSocPercent: Double?) {
+        if (replanning) return
+        replanning = true
+        // bookkeeping up front: a failed re-plan must not retrigger on the next poll
+        lastReplanKm = ObdState.tripKmDriven
+        lastReplanMs = System.currentTimeMillis()
+        val capturedPlan = RouteState.plan
+        if (capturedPlan == null) {
+            replanning = false
+            return
+        }
+        scope.launch {
+            try {
+                val driven = ObdState.tripKmDriven
+                var idx = capturedPlan.points.indexOfLast { it.cumulativeKm <= driven }
+                if (idx < 0) idx = 0
+                if (idx >= capturedPlan.points.size - 1) return@launch // arrived
+                val pos = capturedPlan.points[idx]
+                val tripStart = ObdState.tripStartSoc.value ?: return@launch
+                val socPct = liveSocPercent ?: return@launch
+                val factor = LiveProjection.liveFactor(
+                    capturedPlan, tripStart, ObdState.tripAnchorKm, driven, socPct
+                ) ?: 1.0
+
+                val net = NetClient()
+                val planner = RoutePlanner(
+                    vehicle = VehicleRegistry.byId(RouteState.vehicleId),
+                    calibration = calibration,
+                    osrm = OsrmClient(net),
+                    elevation = ElevationClient(net),
+                    weatherClient = WeatherClient(net),
+                    ocm = OcmClient(net, EnvStore.get(EnvStore.KEY_OCM_API_KEY)),
+                )
+                planner.setLiveConsumptionFactor(factor)
+                val result = planner.plan(
+                    pos.latitude, pos.longitude,
+                    capturedPlan.endLat, capturedPlan.endLon,
+                    startSoc = (socPct / 100.0).coerceIn(0.0, 1.0),
+                    maxChargeSoc = RouteState.maxChargeSoc,
+                    arrivalBufferSoc = RouteState.arrivalBufferSoc,
+                )
+                // publish only if the plan wasn't replaced meanwhile (phone re-plan):
+                // live projections preserve the points instance, a fresh plan doesn't
+                if (RouteState.navigating && RouteState.plan?.points === capturedPlan.points) {
+                    RouteState.plan = result
+                }
+                android.util.Log.d("Replan", "background re-plan OK: ${"%.0f".format(result.distanceKm)} km, " +
+                    "${result.stops.size} stops, arrival ${"%.0f".format(result.arrivalSoc * 100)}%, factor ${"%.2f".format(factor)}")
+            } catch (e: Exception) {
+                android.util.Log.w("Replan", "background re-plan failed (keeping current plan): ${e.message}")
+            } finally {
+                replanning = false
+            }
         }
     }
 
@@ -169,8 +295,7 @@ class ObdService : Service() {
         job?.cancel()
         elm?.disconnect()
         elm = null
-        ObdState.setConnected(false)
-        updateNotification("Disconnected")
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -210,6 +335,11 @@ class ObdService : Service() {
         const val ACTION_CONNECT = "com.mg4.routeplanner.obd.CONNECT"
         const val ACTION_DISCONNECT = "com.mg4.routeplanner.obd.DISCONNECT"
         const val EXTRA_ADDRESS = "address"
+
+        /** background re-plan trigger: every 50 km driven, or at least every 30 min */
+        const val REPLAN_EVERY_KM = 50.0
+        const val REPLAN_EVERY_MIN = 30.0
+
         private const val CHANNEL_ID = "obd"
     }
 }

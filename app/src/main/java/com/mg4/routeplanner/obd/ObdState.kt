@@ -32,6 +32,41 @@ object ObdState {
     @Volatile
     var tripSawCharge: Boolean = false
 
+    // --- live trip trackers (distance from OBD speed integration) ---
+
+    /** km driven since the trip started (resets on navigating false→true) */
+    @Volatile
+    var tripKmDriven: Double = 0.0
+
+    /** seconds of accumulated driving since the trip started (for avg speed) */
+    @Volatile
+    var tripSeconds: Double = 0.0
+
+    /** km at which the current SoC anchor was captured (trip start or last charging stop) */
+    @Volatile
+    var tripAnchorKm: Double = 0.0
+
+    /** last live consumption factor computed for the active plan (display) */
+    @Volatile
+    var lastLiveFactor: Double? = null
+
+    /** integrate one poll tick (1 s) of driving */
+    fun accumulateTrip(speedKmh: Double, dtSec: Double) {
+        tripKmDriven += speedKmh / 3600.0 * dtSec
+        tripSeconds += dtSec
+    }
+
+    fun resetTripDistance() {
+        tripKmDriven = 0.0
+        tripSeconds = 0.0
+        tripAnchorKm = 0.0
+        lastLiveFactor = null
+    }
+
+    /** average speed over the trip, null until a few seconds of data */
+    val tripAvgSpeedKmh: Double?
+        get() = if (tripSeconds > 5.0) tripKmDriven / (tripSeconds / 3600.0) else null
+
     fun update(block: (Readings) -> Readings) {
         _readings.value = block(_readings.value)
     }
@@ -56,7 +91,10 @@ object ObdState {
 
     fun markTripStart() {
         val soc = _readings.value.soc
-        if (soc != null) _tripStartSoc.value = soc
+        if (soc != null) {
+            _tripStartSoc.value = soc
+            tripAnchorKm = tripKmDriven
+        }
     }
 
     /** current SoC drop of the active trip (fraction), or null */

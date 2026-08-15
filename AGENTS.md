@@ -51,8 +51,16 @@ app/src/main/java/com/mg4/routeplanner/
 - Planner, VehicleProfile (`chargeCurve`, `bufferSoc`, `thresholdSoc`, `maxChargeSoc`), UI sliders, displays: **fraction 0..1** (display with `*100`).
 - OBD readings (`ObdState.readings.soc`, PIDs like FUEL_LEVEL, SOC_MG4_*): **percent 0..100** (deliberate). `tripSocDropFraction()` divides by 100.
 
+### Consumption customization & live OBD adaptation
+- **"My typical consumption"** (Config tab, per vehicle, `CalibrationStore`): user kWh/100 km target scales the physics model so its flat-90 reference (`ConsumptionModel.referenceKwhPer100km`) matches it (clamped 0.6–1.6×). OBD-learned bias refines on top.
+- **Live projection** (`route/LiveProjection.kt`): while navigating with OBD, the service rewrites `RouteState.plan` every poll: live factor = actual SoC drop ÷ plan-predicted drop (per trip anchor, charging stops move the anchor), remaining stops' arrival SoC/charge minutes/ETA recomputed, and the next stop's charge target is **bumped** if the projected arrival falls below the buffer (ABRP "charge longer"). **Idempotent**: predictions always derive from the original `RoutePoint.soc` curve — never from the projection's own output.
+- **Background re-plan**: every 50 km driven or 30 min (`REPLAN_EVERY_KM/MIN` in ObdService), non-interrupting — current plan stays active until the new one is ready, then swapped atomically. Inputs: current position from the plan's own geometry at the driven distance (no GPS), live SoC, live consumption factor via `RoutePlanner.setLiveConsumptionFactor` → `ConsumptionModel.biasOverride`. Driven distance = ∫ OBD speed (1 s polls). Failure keeps the current plan. Charging settings come from `RouteState.maxChargeSoc/arrivalBufferSoc` (set by PlanViewModel on plan).
+- MapTab polls `RouteState.plan` every 5 s so live projections reach the phone UI; ObdScreen shows a live projection card (arrival/ETA/factor/next stops).
+- **Live-loop pitfalls**: the poll tick is ~1.5-2.5 s (PID reads + delay(1000)) — distance/avg-speed MUST use the measured dt (`tickStart - lastTickMs`, clamped 0.5-3 s), not a fixed 1 s. Re-plan bookkeeping (`lastReplanKm/Ms`) is set at TRIGGER time, so a failed re-plan doesn't retrigger every poll. Publish guards: the per-poll projection checks `RouteState.plan === plan`; the long-running re-plan checks `RouteState.plan?.points === capturedPlan.points` (projections preserve the points instance, a fresh phone plan doesn't) — prevents stale results from overwriting a fresh phone plan.
+
 ### ViewModels
 - ViewModels taking `Application` MUST extend `AndroidViewModel` — a plain `ViewModel` with an `(Application)` constructor crashes at runtime with "Cannot create an instance" (compile-time silent!). Same for any VM instantiated via Compose `viewModel()`.
+
 
 ### Dependencies / API drift (versions pinned in `gradle/libs.versions.toml`)
 - **MapLibre 11 renamed packages**: `com.mapbox.*` → `org.maplibre.android.*` (MapLibreMap, MapLibre.getInstance), geojson → `org.maplibre.geojson.*` (transitive `android-sdk-geojson`). `queryRenderedFeatures(PointF, vararg layers)`. `Property.LINE_CAP_ROUND`. `style.addImage(name, Bitmap)` for custom icons.

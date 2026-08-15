@@ -45,10 +45,20 @@ class ConsumptionModel(
     }
 
     /**
-     * Energy (kWh) for a route segment.
-     * @param headwindKmh positive = against direction of travel
+     * Transient live-consumption multiplier used by background re-plans
+     * (OBD-driven); 1.0 = off. Volatile: candidates are scored in parallel.
      */
-    fun energyKwh(
+    @Volatile
+    var biasOverride: Double = 1.0
+
+    /**
+     * The model's own flat-90 km/h prediction, kWh/100 km. The user's
+     * "my typical consumption" target is scaled against this reference.
+     */
+    fun referenceKwhPer100km(): Double = rawEnergyKwh(100.0, 90.0, 0.0, 0.0, 20.0, 0.0)
+
+    /** physics without user target / bias (kept pure for the reference) */
+    private fun rawEnergyKwh(
         distanceKm: Double,
         speedKmh: Double,
         elevationGainM: Double,
@@ -61,8 +71,32 @@ class ConsumptionModel(
         val flatKwh = tractionKw(effectiveSpeed, tempC) / speedKmh * distanceKm
         val gainKwh = vehicle.massKg * g * elevationGainM / (vehicle.drivetrainEfficiency * 3.6e6)
         val regenKwh = vehicle.massKg * g * elevationLossM * vehicle.regenEfficiency / 3.6e6
-        val total = (flatKwh + gainKwh - regenKwh) * calibration.bias(vehicle.id) * coldBatteryFactor(tempC)
+        val total = (flatKwh + gainKwh - regenKwh) * coldBatteryFactor(tempC)
         return max(0.0, total)
+    }
+
+    /**
+     * Energy (kWh) for a route segment.
+     * @param headwindKmh positive = against direction of travel
+     */
+    fun energyKwh(
+        distanceKm: Double,
+        speedKmh: Double,
+        elevationGainM: Double,
+        elevationLossM: Double,
+        tempC: Double,
+        headwindKmh: Double,
+    ): Double {
+        if (distanceKm <= 0.0) return 0.0
+        val raw = rawEnergyKwh(distanceKm, speedKmh, elevationGainM, elevationLossM, tempC, headwindKmh)
+        // "my typical consumption" target scales the physics shape to the user's reality
+        val target = calibration.typicalConsumptionKwhPer100km(vehicle.id)
+        val typicalFactor = if (target != null && target > 0.0) {
+            (target / referenceKwhPer100km()).coerceIn(0.6, 1.6)
+        } else {
+            1.0
+        }
+        return raw * typicalFactor * calibration.bias(vehicle.id) * biasOverride
     }
 
     /** DC charge time in minutes between two SoC fractions (0..1). */

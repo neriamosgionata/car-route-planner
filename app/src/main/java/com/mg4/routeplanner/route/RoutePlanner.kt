@@ -89,6 +89,14 @@ class RoutePlanner(
     private val bufferSoc = vehicle.arrivalBufferSoc
     private val thresholdSoc = vehicle.chargeThresholdSoc
 
+    /**
+     * Live consumption factor (OBD-driven, see LiveProjection) applied to the
+     * whole plan. Set before plan(); 1.0 = neutral.
+     */
+    fun setLiveConsumptionFactor(f: Double) {
+        model.biasOverride = f.coerceIn(0.6, 1.6)
+    }
+
     private data class Sample(val lat: Double, val lon: Double, val elev: Double)
 
     /**
@@ -198,7 +206,7 @@ class RoutePlanner(
         private var attempts = 0
 
         suspend fun planLeg(route: OsrmRouteLike, startSoc: Double, depth: Int): SimResult? {
-            if (depth > 10 || ++attempts > 30) return null
+            if (depth > 20 || ++attempts > 60) return null
             val sim = simulate(route, startSoc)
             if (sim.lowSoc < minSocSeen) minSocSeen = sim.lowSoc
             val appended = appendSamples(
@@ -686,6 +694,7 @@ class RoutePlanner(
         listOf(0.55, 0.65, 0.75, 0.85, currentMaxCharge)
             .filter { it <= currentMaxCharge }
             .distinct()
+            .ifEmpty { listOf(currentMaxCharge) } // low max-charge cap (e.g. 50%): still charge to the cap
 
     private fun toRouteLike(r: com.mg4.routeplanner.data.net.OsrmRoute): OsrmRouteLike =
         OsrmRouteLike(r.distance, r.duration, r.geometry)

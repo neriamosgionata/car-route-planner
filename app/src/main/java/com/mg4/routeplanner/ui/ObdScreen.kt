@@ -14,18 +14,34 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.mg4.routeplanner.RouteState
 import com.mg4.routeplanner.obd.ObdState
+import com.mg4.routeplanner.route.PlanResult
+import kotlinx.coroutines.delay
 
 @Composable
 fun ObdScreen(vm: ObdViewModel) {
     val state by vm.state.collectAsState()
     val readings by ObdState.readings.collectAsState()
     val pidResults by ObdState.pidTestResults.collectAsState()
+
+    // the plan is rewritten live by the OBD service while navigating
+    var livePlan by remember { mutableStateOf<PlanResult?>(null) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            livePlan = RouteState.plan
+            delay(2000)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -73,7 +89,40 @@ fun ObdScreen(vm: ObdViewModel) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(vm.deviceLabel(device), modifier = Modifier.weight(1f))
-                    if (readings.connected) {
+        if (RouteState.navigating && livePlan != null) {
+            val p = livePlan!!
+            val eta = java.time.LocalTime.now()
+                .plusMinutes(p.durationMinutes.toLong())
+                .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
+            val factor = ObdState.lastLiveFactor
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Live route projection", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        buildString {
+                            append("Arrival: %.0f%% SoC · ETA %s\n".format(p.arrivalSoc * 100, eta))
+                            append("Remaining: %.0f min (%.0f km at %.0f km/h)\n".format(
+                                p.durationMinutes,
+                                (p.distanceKm - ObdState.tripKmDriven).coerceAtLeast(0.0),
+                                p.avgSpeedKmh,
+                            ))
+                            factor?.let { append("Live consumption factor: %.2f×\n".format(it)) }
+                            append("Driven: %.0f km".format(ObdState.tripKmDriven))
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    p.stops.take(2).forEach { stop ->
+                        Text(
+                            "→ ${stop.name} — at ${stop.distanceFromStartKm.toInt()} km, " +
+                                "arrive ${(stop.arrivalSoc * 100).toInt()}%, charge ${stop.chargeMinutes.toInt()} min",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (readings.connected) {
                         OutlinedButton(onClick = vm::disconnect) { Text("Disconnect") }
                     } else {
                         Button(onClick = { vm.connect(device) }) { Text("Connect") }

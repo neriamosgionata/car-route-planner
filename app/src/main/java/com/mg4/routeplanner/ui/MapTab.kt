@@ -268,6 +268,14 @@ fun MapTab(vm: PlanViewModel) {
 
     LaunchedEffect(state.plan) { plan = state.plan }
 
+    // while navigating the OBD service rewrites RouteState.plan live; keep the map in sync
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(5000)
+            plan = RouteState.plan
+        }
+    }
+
     // sync markers with vm state (external edits from Planner tab / locate).
     // markers are created lazily so no phantom marker shows at (0,0)
     LaunchedEffect(state.startLat, state.startLon, maplibreMap) {
