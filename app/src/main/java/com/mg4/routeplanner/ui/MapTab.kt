@@ -163,6 +163,7 @@ fun MapTab(vm: PlanViewModel) {
     var suggestions by remember { mutableStateOf<List<com.mg4.routeplanner.data.net.Geocoder.Place>>(emptyList()) }
     var searching by remember { mutableStateOf(false) }
     var applyAfterPermission by remember { mutableStateOf(false) }
+    var populateStartAfterPermission by remember { mutableStateOf(false) }
     var searchFocused by remember { mutableStateOf(false) }
 
     fun locateMe() {
@@ -237,6 +238,20 @@ fun MapTab(vm: PlanViewModel) {
         )
     }
 
+    /** fills the start field with the last known location (startup auto-populate) */
+    fun populateStartFromLocation() {
+        val loc = try {
+            val lm = context.getSystemService(android.content.Context.LOCATION_SERVICE) as android.location.LocationManager?
+            lm?.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER)
+                ?: lm?.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
+        } catch (_: SecurityException) {
+            null
+        } ?: return
+        val lat = String.format(java.util.Locale.US, "%.6f", loc.latitude)
+        val lon = String.format(java.util.Locale.US, "%.6f", loc.longitude)
+        vm.setStart(lat, lon, "My current location")
+    }
+
     val locationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -245,6 +260,10 @@ fun MapTab(vm: PlanViewModel) {
             if (applyAfterPermission) {
                 applyMyLocationToPick()
                 applyAfterPermission = false
+            }
+            if (populateStartAfterPermission) {
+                populateStartAfterPermission = false
+                if (state.startLat.isEmpty()) populateStartFromLocation()
             }
         }
     }
@@ -363,6 +382,25 @@ fun MapTab(vm: PlanViewModel) {
             if (thenApply) applyMyLocationToPick() else locateMe()
         } else {
             locationPermissionLauncher.launch(android.Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+
+    // on app startup, pre-fill the start field with the current location
+    LaunchedEffect(Unit) {
+        if (state.startLat.isEmpty()) {
+            val granted = try {
+                androidx.core.content.ContextCompat.checkSelfPermission(
+                    context, android.Manifest.permission.ACCESS_FINE_LOCATION
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            } catch (_: Exception) {
+                false
+            }
+            if (granted) {
+                populateStartFromLocation()
+            } else {
+                populateStartAfterPermission = true
+                locationPermissionLauncher.launch(android.Manifest.permission.ACCESS_FINE_LOCATION)
+            }
         }
     }
 
@@ -1365,12 +1403,14 @@ private fun installLayers(map: MapLibreMap) {
             )
         )
     }
-    // chargers: SQL-computed clusters at all zooms (features carry a "count"),
-    // individual pins only at street zoom (>= CHARGER_POPUP_MIN_ZOOM)
+    // chargers: SQL-computed clusters (features carry "count"/"label") below
+    // street zoom, individual pins at >= CHARGER_POPUP_MIN_ZOOM — ONE source.
+    // Layer filters must stay simple: `not(has(...))` and missing textFont both
+    // silently kill the whole source's rendering in MapLibre 11
     style.addSource(GeoJsonSource(SRC_CHARGERS, FeatureCollection.fromFeatures(listOf())))
-    style.addImage("charger-pin", chargerPinBitmap())
     style.addLayer(
         CircleLayer("pt-chargers-clusters", SRC_CHARGERS)
+            .withFilter(Expression.has("count"))
             .withProperties(
                 PropertyFactory.circleColor(Color.rgb(0, 150, 136)),
                 PropertyFactory.circleRadius(18f),
@@ -1389,9 +1429,10 @@ private fun installLayers(map: MapLibreMap) {
                 PropertyFactory.textIgnorePlacement(true),
             )
     )
+    style.addImage("charger-pin", chargerPinBitmap())
     style.addLayer(
         SymbolLayer("pt-chargers-pins", SRC_CHARGERS)
-            .withFilter(Expression.not(Expression.has("count")))
+            .withFilter(Expression.gte(Expression.zoom(), Expression.literal(CHARGER_POPUP_MIN_ZOOM.toFloat())))
             .withProperties(
                 PropertyFactory.iconImage("charger-pin"),
                 PropertyFactory.iconSize(1.15f),
@@ -1423,8 +1464,7 @@ private fun installLayers(map: MapLibreMap) {
 
 private fun placeChargerFeatures(map: MapLibreMap, features: List<Feature>) {
     val source = map.style?.getSourceAs<GeoJsonSource>(SRC_CHARGERS) ?: return
-    val fc = FeatureCollection.fromFeatures(features)
-    source.setGeoJson(fc)
+    source.setGeoJson(FeatureCollection.fromFeatures(features))
 }
 
 /** cluster cell size in km for a zoom: finer cells as you zoom in */
