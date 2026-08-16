@@ -6,6 +6,12 @@ import android.graphics.Color
 import android.graphics.Paint
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -15,6 +21,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -124,6 +131,9 @@ private const val SRC_CAR = "pt-car"
 /** pin taps show the charger popup only at street-level zoom */
 private const val CHARGER_POPUP_MIN_ZOOM = 14.0
 
+/** stops drawer under the search bar: max list height before it scrolls */
+private val STOPS_DRAWER_LIST_MAX_HEIGHT = 220.dp
+
 /**
  * OSM map tab: tap/long-press to place start/destination, drag markers,
  * plan button, route overlay, current-location dot.
@@ -133,6 +143,10 @@ private const val CHARGER_POPUP_MIN_ZOOM = 14.0
 fun MapTab(vm: PlanViewModel) {
     val context = LocalContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current
+    val mapView = remember {
+        MapLibre.getInstance(context)
+        MapView(context)
+    }
     val sheetState = remember {
         androidx.compose.material3.SheetState(
             skipPartiallyExpanded = false,
@@ -156,7 +170,10 @@ fun MapTab(vm: PlanViewModel) {
     var showChargers by remember { mutableStateOf(true) }
     var lastRenderState by remember { mutableStateOf<Triple<Double, Double, Double>?>(null) }
     var chargerPopup by remember { mutableStateOf<Pair<ChargerInfo, androidx.compose.ui.geometry.Offset>?>(null) }
+    var stopsDrawerOpen by remember { mutableStateOf(false) }
+    var topUiHeightPx by remember { mutableStateOf(0) }
     val chargerScope = rememberCoroutineScope()
+    val uiScope = rememberCoroutineScope()
 
     // search
     var query by remember { mutableStateOf("") }
@@ -436,7 +453,40 @@ fun MapTab(vm: PlanViewModel) {
         )
     }
 
-    LaunchedEffect(state.plan) { plan = state.plan }
+    // plan finished (or was cleared): sync the local plan, open the stops
+    // drawer and zoom out so the whole route fits ABRP-style. The camera is
+    // budgeted to the map band above the peeked sheet (minus search bar +
+    // drawer), so the route stays visible while both are open.
+    LaunchedEffect(state.plan) {
+        plan = state.plan
+        val p = state.plan
+        if (p == null) {
+            stopsDrawerOpen = false
+            return@LaunchedEffect
+        }
+        val map = maplibreMap ?: return@LaunchedEffect
+        stopsDrawerOpen = true
+        delay(400) // let the route polyline + drawer render before fitting
+        // the user may have cleared/re-planned during the delay — skip the fit
+        if (state.plan !== p) return@LaunchedEffect
+        // budget the fit to the map area that is ACTUALLY visible: below the
+        // top UI (measured) and above the sheet (its live offset — at peek it
+        // is 84 dp, more when the user has it dragged up)
+        val dm = context.resources.displayMetrics
+        val topUiPx = if (topUiHeightPx > 0) topUiHeightPx else (340 * dm.density).toInt()
+        // requireOffset() = the sheet's top edge Y in the layout (peek ≈ 84 dp
+        // from the bottom, expanded ≈ 0); if the user has the sheet dragged up
+        // when the plan lands, still budget for the peeked position — the map
+        // area it leaves uncovered is what the fit should target
+        val peekTopPx = (mapView.height - 84 * dm.density).toInt()
+        val sheetTopPx = maxOf(sheetState.requireOffset().toInt(), peekTopPx)
+            .coerceAtLeast((dm.heightPixels * 0.35f).toInt())
+        fitRouteCamera(map, p, context, topUiPx, sheetTopPx)
+        // kick the render loop: on this device the map sometimes stops
+        // repainting mid-flight (the GL thread wedges); pause/resume restarts it
+        mapView.onPause()
+        mapView.onResume()
+    }
 
     // while navigating the OBD service rewrites RouteState.plan live; keep the map in sync
     var navigating by remember { mutableStateOf(RouteState.navigating) }
@@ -445,6 +495,19 @@ fun MapTab(vm: PlanViewModel) {
             delay(5000)
             plan = RouteState.plan
             navigating = RouteState.navigating
+        }
+    }
+
+    // satnav: the drawer would cover the followed camera area — close it
+    LaunchedEffect(navigating) {
+        if (navigating) stopsDrawerOpen = false
+    }
+
+    // the sheet draws over the map Box: an expanded sheet would cover the
+    // drawer's list, so close the drawer when the user drags the sheet up
+    LaunchedEffect(sheetState.currentValue) {
+        if (sheetState.currentValue == androidx.compose.material3.SheetValue.Expanded) {
+            stopsDrawerOpen = false
         }
     }
 
@@ -540,11 +603,6 @@ fun MapTab(vm: PlanViewModel) {
                 map.updateMarker(marker)
             }
         }
-    }
-
-    val mapView = remember {
-        MapLibre.getInstance(context)
-        MapView(context)
     }
 
     DisposableEffect(Unit) {
@@ -651,15 +709,16 @@ fun MapTab(vm: PlanViewModel) {
         )
 
         maplibreMap?.let { map ->
-            MapOverlayUpdater(map = map, plan = plan, myLoc = myLoc, navigating = navigating)
+            MapOverlayUpdater(map = map, plan = plan, myLoc = myLoc)
         }
 
-        // search bar + suggestions (top)
+        // search bar + suggestions + stops drawer (top)
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(12.dp)
+                .onSizeChanged { topUiHeightPx = it.height },
         ) {
             OutlinedTextField(
                 value = query,
@@ -751,6 +810,26 @@ fun MapTab(vm: PlanViewModel) {
                             }
                         }
                     }
+                }
+            }
+            // stops drawer: slides down from under the search bar; closing it
+            // expands the bottom sheet so the plan summary is revealed
+            AnimatedVisibility(
+                visible = stopsDrawerOpen && plan != null,
+                enter = expandVertically(animationSpec = tween(250), expandFrom = Alignment.Top) + fadeIn(tween(250)),
+                exit = shrinkVertically(animationSpec = tween(200)) + fadeOut(tween(200)),
+                modifier = Modifier.padding(top = 8.dp),
+            ) {
+                plan?.let { p ->
+                    StopsDrawer(
+                        stops = p.stops,
+                        onClose = {
+                            stopsDrawerOpen = false
+                            uiScope.launch {
+                                runCatching { sheetState.expand() }
+                            }
+                        },
+                    )
                 }
             }
         }
@@ -1131,47 +1210,6 @@ fun MapTab(vm: PlanViewModel) {
                                 maxLines = 1,
                             )
                         }
-                        // long stop lists scroll within the card; the rest of
-                        // the sheet (buttons/sliders) stays fixed
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 240.dp)
-                                .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            p.stops.forEach { stop ->
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Icon(
-                                        Icons.Filled.EvStation,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.secondary,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Column(
-                                        modifier = Modifier.weight(1f),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Text(
-                                            stop.name,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            "at ${stop.distanceFromStartKm.toInt()} km · charge ${stop.chargeMinutes.toInt()} min",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    SoCBadge(stop.arrivalSoc)
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -1321,6 +1359,92 @@ private fun SoCBadge(soc: Double) {
     }
 }
 
+/**
+ * Planned charging stops in a drawer that slides down from the top of the
+ * map, under the search bar (the bottom sheet no longer lists them).
+ */
+@Composable
+private fun StopsDrawer(
+    stops: List<com.mg4.routeplanner.route.ChargingStop>,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
+    ) {
+        Column(Modifier.padding(vertical = 6.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, end = 4.dp),
+            ) {
+                Icon(
+                    Icons.Filled.EvStation,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "Charging stops (${stops.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                )
+                IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close stops", modifier = Modifier.size(16.dp))
+                }
+            }
+            if (stops.isEmpty()) {
+                Text(
+                    "No charging stops needed",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = STOPS_DRAWER_LIST_MAX_HEIGHT)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    stops.forEach { stop ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    stop.name,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    "at ${stop.distanceFromStartKm.toInt()} km · charge ${stop.chargeMinutes.toInt()} min",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            SoCBadge(stop.arrivalSoc)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun markerNear(
     map: MapLibreMap,
     latLng: LatLng,
@@ -1389,7 +1513,6 @@ private fun MapOverlayUpdater(
     map: MapLibreMap,
     plan: PlanResult?,
     myLoc: Pair<Double, Double>?,
-    navigating: Boolean,
 ) {
     // live projections replace the PlanResult wrapper every poll but PRESERVE
     // the points instance — only redraw when the geometry actually changed
@@ -1398,7 +1521,7 @@ private fun MapOverlayUpdater(
         val pts = plan?.points
         if (pts === lastPoints) return@LaunchedEffect
         lastPoints = pts
-        drawRoute(map, plan, fitCamera = !navigating)
+        drawRoute(map, plan)
     }
     LaunchedEffect(myLoc) {
         if (myLoc != null) {
@@ -1685,7 +1808,7 @@ private fun carArrowBitmap(): Bitmap {
     return bmp
 }
 
-private fun drawRoute(map: MapLibreMap, plan: PlanResult?, fitCamera: Boolean = true) {
+private fun drawRoute(map: MapLibreMap, plan: PlanResult?) {
     val style = map.style ?: return
     val routeSource = style.getSourceAs<GeoJsonSource>(SRC_ROUTE) ?: return
     val stopsSource = style.getSourceAs<GeoJsonSource>(SRC_STOPS) ?: return
@@ -1706,35 +1829,73 @@ private fun drawRoute(map: MapLibreMap, plan: PlanResult?, fitCamera: Boolean = 
             plan.stops.map { Feature.fromGeometry(Point.fromLngLat(it.longitude, it.latitude)) }
         )
     )
+}
 
-    // fit camera to route bounding box with zoom computed from the span
+/**
+ * ABRP-style fit: zoom so the WHOLE route (with a margin) is visible in the
+ * map band that stays uncovered after the plan finishes — between the bottom
+ * of the top UI (search bar + stops drawer, [topUiPx]) and the top of the
+ * bottom sheet ([sheetTopPx]). The old fit budgeted both axes to 1900 px and
+ * ignored the sheet, so parts of the route were always cut off.
+ */
+private fun fitRouteCamera(
+    map: MapLibreMap,
+    plan: PlanResult,
+    context: android.content.Context,
+    topUiPx: Int,
+    sheetTopPx: Int,
+) {
+    val pts = plan.points
+    if (pts.size < 2) return
     var minLat = Double.MAX_VALUE
     var maxLat = -Double.MAX_VALUE
     var minLon = Double.MAX_VALUE
     var maxLon = -Double.MAX_VALUE
-    for (p in plan.points) {
+    for (p in pts) {
         if (p.latitude < minLat) minLat = p.latitude
         if (p.latitude > maxLat) maxLat = p.latitude
         if (p.longitude < minLon) minLon = p.longitude
         if (p.longitude > maxLon) maxLon = p.longitude
     }
-    val latSpan = maxLat - minLat
-    val lonSpan = maxLon - minLon
-    val latZoom = spanToZoom(latSpan, mapHeightPx = 1900.0)
-    val lonZoom = spanToZoom(lonSpan, mapHeightPx = 1900.0)
-    if (!fitCamera) return
-    val zoom = minOf(latZoom, lonZoom, 16.0).coerceAtLeast(3.0)
-    val camera = CameraPosition.Builder()
-        .target(LatLng((minLat + maxLat) / 2, (minLon + maxLon) / 2))
-        .zoom(zoom)
-        .build()
-    map.animateCamera(CameraUpdateFactory.newCameraPosition(camera))
-}
-
-/** web-mercator zoom level that fits a span (degrees) vertically (world = 512 px at zoom 0) */
-private fun spanToZoom(spanDeg: Double, mapHeightPx: Double): Double {
-    val effective = (spanDeg + 0.0005).coerceAtLeast(0.001)
-    return Math.log(360.0 * mapHeightPx / (512.0 * effective)) / Math.log(2.0)
+    val dm = context.resources.displayMetrics
+    val d = dm.density
+    val padPx = 20 * d
+    val wBudget = dm.widthPixels - 2 * padPx
+    val hBudget = (sheetTopPx - topUiPx - padPx).coerceAtLeast(120f)
+    val lonSpan = (maxLon - minLon).coerceAtLeast(0.001) * 1.15
+    val lonZoom = Math.log(360.0 * wBudget / (512.0 * lonSpan)) / Math.log(2.0)
+    // vertical fit uses the true web-mercator span: the linear px/° formula is
+    // only valid at the equator — at lat 43.8 the 1/cos(43.8) = 1.38× stretch
+    // would render the route ~27% taller than the budget and clip its ends
+    val centerLat = (minLat + maxLat) / 2.0
+    val padLatHalf = (maxLat - minLat).coerceAtLeast(0.001) * 1.15 / 2.0
+    val mercMax = Math.log(Math.tan(Math.PI / 4.0 + (centerLat + padLatHalf) * Math.PI / 360.0))
+    val mercMin = Math.log(Math.tan(Math.PI / 4.0 + (centerLat - padLatHalf) * Math.PI / 360.0))
+    val latZoom = Math.log(hBudget * 2.0 * Math.PI / (512.0 * (mercMax - mercMin))) / Math.log(2.0)
+    val zoom = minOf(latZoom, lonZoom, 15.0).coerceAtLeast(2.5)
+    // center the route in the VISIBLE band, not the screen center: the camera
+    // targets a point `dy` px north of the route center so the route's center
+    // lands at the band's center (the sheet + top UI are off-center on screen)
+    val degPerPx = 360.0 / (512.0 * Math.pow(2.0, zoom))
+    val bandCenterY = (topUiPx + sheetTopPx) / 2.0
+    val screenCenterY = dm.heightPixels / 2.0
+    // mercator compresses degrees-per-pixel by cos(φ): the pixel offset must be
+    // converted with that factor or the route center lands off-center in the band
+    val targetLat = centerLat + (bandCenterY - screenCenterY) * degPerPx * Math.cos(centerLat * Math.PI / 180.0)
+    val targetLon = (minLon + maxLon) / 2.0
+    // NO explicit duration: on MapLibre 11 here a camera update with a fixed
+    // short duration + a large zoom/pan delta freezes the render — the map
+    // keeps showing the last frame at the old camera while cameraPosition
+    // reports the new one. Without a duration MapLibre picks a flyTo-style
+    // timeline and renders it correctly (the pre-change fit worked this way).
+    map.animateCamera(
+        CameraUpdateFactory.newCameraPosition(
+            CameraPosition.Builder()
+                .target(LatLng(targetLat, targetLon))
+                .zoom(zoom)
+                .build()
+        )
+    )
 }
 
 /**
