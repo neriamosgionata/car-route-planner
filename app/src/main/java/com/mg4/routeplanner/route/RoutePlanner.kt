@@ -62,15 +62,15 @@ data class PlanResult(
  *
  * 1. Route with OSRM, simulate battery drain along the polyline.
  * 2. When SoC drops below the threshold, search candidate fast chargers along
- *    the WHOLE remaining leg: probe points both BEFORE the crossing (charge
- *    early) and AFTER it (dive below the threshold, like ABRP's degraded
- *    mode — a small gap in the wanted arrival SoC is tolerated). For each
- *    candidate × charge target, re-route probe -> charger -> destination and
- *    pick the combination minimizing arrival time (feasible-first).
+ *    the WHOLE remaining leg, gated by the user's minimum charger-arrival
+ *    SoC (no diving below it). Each candidate is charged to an EXACT target
+ *    (drop to the destination + the user's destination arrival buffer — no
+ *    tolerance, no overshoot) and re-routed probe -> charger -> destination;
+ *    pick the one minimizing arrival time (feasible-first).
  * 3. Commit the stop, continue on the real onward leg.
  * 4. If a leg finds no usable charger — or real elevation shows the winner is
  *    unreachable — BACKTRACK like ABRP: unwind the committed stops and
- *    re-charge longer at the previous one (55% -> 65% -> ... -> max), then
+ *    re-charge longer at the previous one (+10% steps up to the cap), then
  *    re-run its onward leg. If that fails too, unwind one stop further up.
  *    Only when the whole stack has been tried (including a 40 km search
  *    radius) does the plan fail.
@@ -130,6 +130,7 @@ class RoutePlanner(
     private var weatherCurrent = WeatherSample(20.0, 0.0)
     /** per-plan charging settings (defaults from the vehicle profile) */
     private var currentBuffer = bufferSoc
+    private var currentChargerArrival = thresholdSoc
     private var currentMaxCharge = vehicle.maxChargeSoc
 
     private data class Candidate(
@@ -393,8 +394,8 @@ class RoutePlanner(
 
         /**
          * Chargers near probe points along the whole leg — both sides of the
-         * threshold crossing (earlier = charge early, later = dive below the
-         * threshold, tolerating a small gap in the wanted arrival SoC).
+         * threshold crossing (earlier = charge early, later = lower arrival
+         * SoC at the charger, down to the user's minimum charger-arrival).
          * Radius expands until non-empty ([maxRadius]); [focused] restricts the
          * probes to the crossing region for the desperate wider-radius pass.
          * Dedupes by charger id, keeping the earliest probe (most SoC margin).
@@ -427,8 +428,9 @@ class RoutePlanner(
                     .distinct()
                     .sorted()
             }
-            // probes where the battery can't even reach a nearby charger are useless
-            val usableProbes = probeIndices.filter { sim.socAt[it] >= 0.04 }
+            // probes where the battery can't reach a charger with the user's
+            // minimum charger-arrival SoC are useless (no dive-below tolerance)
+            val usableProbes = probeIndices.filter { sim.socAt[it] >= currentChargerArrival }
 
             val best = HashMap<Long, ChargerProbe>()
             for (idx in usableProbes) {
@@ -470,9 +472,11 @@ class RoutePlanner(
         headwindKmh: Double = 0.0,
         maxChargeSoc: Double = vehicle.maxChargeSoc,
         arrivalBufferSoc: Double = vehicle.arrivalBufferSoc,
+        chargerArrivalSoc: Double = vehicle.chargeThresholdSoc,
     ): PlanResult {
         currentMaxCharge = maxChargeSoc.coerceIn(0.5, 0.95)
-        currentBuffer = arrivalBufferSoc.coerceIn(0.05, 0.30)
+        currentBuffer = arrivalBufferSoc.coerceIn(0.0, 0.30)
+        currentChargerArrival = chargerArrivalSoc.coerceIn(0.0, 0.30)
         var ahead: OsrmRouteLike? = null
         val weather = if (tempC != null) {
             WeatherSample(tempC, headwindKmh)
@@ -504,7 +508,8 @@ class RoutePlanner(
         val finalSim = session.planLeg(firstLeg, startSoc.coerceIn(0.0, 1.0), depth = 0)
             ?: throw IllegalStateException(
                 "No reachable fast charger (CCS 50+ kW) found. Searched the whole route " +
-                    "(probing ahead and below ${"%.0f".format(thresholdSoc * 100)}% SoC, widening to 40 km) " +
+                    "(probing ahead down to your ${"%.0f".format(currentChargerArrival * 100)}% charger-arrival minimum, " +
+                    "widening to 40 km) " +
                     "and re-charged longer at earlier stops " +
                     "(${"%.0f".format(max(0.0, session.minSocSeen) * 100)}% was the lowest the battery got). " +
                     "Start with a higher SoC or pick a route near a motorway corridor."
@@ -562,8 +567,12 @@ class RoutePlanner(
         if (list.size > newSize) list.subList(newSize, list.size).clear()
     }
 
-    private fun nextTargetAbove(current: Double): Double? =
-        chargeTargets().firstOrNull { it > current + 0.001 }
+    /** backtracking: charge LONGER at the same stop (+10% steps up to the cap) */
+    private fun nextTargetAbove(current: Double): Double? {
+        if (current >= currentMaxCharge - 0.001) return null
+        val next = current + 0.10
+        return if (next <= currentMaxCharge + 0.001) next else currentMaxCharge
+    }
 
     /** real onward route to the destination, cached per start/end */
     private suspend fun onwardLeg(charger: OcmClient.Charger, endLat: Double, endLon: Double): OsrmRouteLike =
@@ -642,59 +651,35 @@ class RoutePlanner(
             // detour measured against the route REMAINING from the departure point
             val remainingOrigM = aheadLegDistM - sim.profile.cumKmAt[probe.departureIndex] * 1000.0
 
-            var bestForCharger: Candidate? = null
-            for (target in chargeTargets()) {
-                if (target <= simA.arrivalSoc + 0.01) continue
-                val chargeMin = model.chargeTimeMinutes(simA.arrivalSoc, target)
-                val arrivalSec = legA.durationSec + chargeMin * 60 + legB.durationSec
-                val detourKm = (legA.distanceM + legB.distanceM) / 1000.0 - remainingOrigM / 1000.0
-                val feasible = target - socDropB >= currentBuffer
-                // feasible always beats infeasible; within a class pick the fastest.
-                // NOTE: the first candidate must always be accepted as the baseline,
-                // even when infeasible — otherwise all-infeasible legs yield nothing.
-                val beats = if (feasible) {
-                    bestForCharger == null || !bestForCharger.isFeasible ||
-                        arrivalSec < bestForCharger.arrivalTimeSec
-                } else {
-                    bestForCharger == null ||
-                        (!bestForCharger.isFeasible && arrivalSec < bestForCharger.arrivalTimeSec)
-                }
-                if (beats) {
-                    bestForCharger = Candidate(
-                        charger = probe.charger,
-                        departureIndex = probe.departureIndex,
-                        departureSoc = probe.departureSoc,
-                        legA = legA,
-                        legB = legB,
-                        chargeTarget = target,
-                        chargeMinutes = chargeMin,
-                        arrivalTimeSec = arrivalSec,
-                        detourKm = max(0.0, detourKm),
-                        isFeasible = feasible,
-                    )
-                }
-            }
-            if (bestForCharger == null) {
-                android.util.Log.d(
-                    "Planner",
-                    "cand skipped: ${probe.charger.name.take(24)} depIdx=${probe.departureIndex} " +
-                        "depSoc=${"%.1f".format(probe.departureSoc * 100)}% arr=${"%.1f".format(simA.arrivalSoc * 100)}% " +
-                        "(all targets <= arrival)"
-                )
-            }
-            bestForCharger
+            // EXACT target: charge only enough to arrive at the destination
+            // with exactly the user's arrival buffer (no coarse ladder, no
+            // overshoot). Infeasible = even max charge can't reach it; the
+            // candidate is still kept as baseline so upstream backtracking
+            // (charging longer at an earlier stop) has something to work with.
+            val exactTarget = socDropB + currentBuffer
+            val target = exactTarget.coerceIn(simA.arrivalSoc + 0.005, currentMaxCharge)
+            val feasible = exactTarget <= currentMaxCharge + 0.001
+            val chargeMin = model.chargeTimeMinutes(simA.arrivalSoc, target)
+            val arrivalSec = legA.durationSec + chargeMin * 60 + legB.durationSec
+            val detourKm = (legA.distanceM + legB.distanceM) / 1000.0 - remainingOrigM / 1000.0
+            Candidate(
+                charger = probe.charger,
+                departureIndex = probe.departureIndex,
+                departureSoc = probe.departureSoc,
+                legA = legA,
+                legB = legB,
+                chargeTarget = target,
+                chargeMinutes = chargeMin,
+                arrivalTimeSec = arrivalSec,
+                detourKm = max(0.0, detourKm),
+                isFeasible = feasible,
+            )
         } catch (e: Exception) {
             // one degenerate candidate (empty route, network blip) must not abort the plan
             android.util.Log.d("Planner", "cand failed: ${probe.charger.name.take(24)} — ${e.message?.take(60)}")
             null
         }
     }
-
-    private fun chargeTargets(): List<Double> =
-        listOf(0.55, 0.65, 0.75, 0.85, currentMaxCharge)
-            .filter { it <= currentMaxCharge }
-            .distinct()
-            .ifEmpty { listOf(currentMaxCharge) } // low max-charge cap (e.g. 50%): still charge to the cap
 
     private fun toRouteLike(r: com.mg4.routeplanner.data.net.OsrmRoute): OsrmRouteLike =
         OsrmRouteLike(r.distance, r.duration, r.geometry)

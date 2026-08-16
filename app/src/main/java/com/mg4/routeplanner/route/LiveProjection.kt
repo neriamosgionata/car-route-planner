@@ -91,23 +91,29 @@ object LiveProjection {
             )
         }
 
-        val buffer = vehicle.arrivalBufferSoc
-        val maxTarget = vehicle.maxChargeSoc
+        // the plan's actual charging settings (what the user set in the UI)
+        val destBuffer = com.mg4.routeplanner.RouteState.arrivalBufferSoc
+        val chargerBuffer = com.mg4.routeplanner.RouteState.chargerArrivalSoc
+        val maxTarget = com.mg4.routeplanner.RouteState.maxChargeSoc
         var projectedFinal = arrivalAt(plan.distanceKm)
         val projectedStops = mutableListOf<ChargingStop>()
         var offset = 0.0 // cumulative target bumps: raises every later arrival
 
         for (i in remainingStops.indices) {
             val stop = remainingStops[i]
-            val nextAnchorArrival = if (i + 1 < remainingStops.size) {
+            val isLast = i + 1 >= remainingStops.size
+            val nextAnchorArrival = if (!isLast) {
                 arrivalAt(remainingStops[i + 1].distanceFromStartKm) + offset
             } else {
                 projectedFinal + offset
             }
             var target = stop.targetSoc
-            // can't reach the next anchor with buffer? charge longer here (ABRP-style)
-            if (nextAnchorArrival < buffer) {
-                val need = (buffer - nextAnchorArrival).coerceAtMost(maxTarget - target)
+            // can't reach the next anchor with its minimum arrival SoC?
+            // charge longer here (ABRP-style): next stop -> charger min,
+            // final destination -> destination min
+            val anchorBuffer = if (isLast) destBuffer else chargerBuffer
+            if (nextAnchorArrival < anchorBuffer) {
+                val need = (anchorBuffer - nextAnchorArrival).coerceAtMost(maxTarget - target)
                 if (need > 0.01) {
                     target += need
                     offset += need

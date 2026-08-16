@@ -35,6 +35,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         val startSoc: Float = 1.0f,
         val maxChargeSoc: Float = 0.80f,
         val arrivalBufferSoc: Float = 0.10f,
+        val chargerArrivalSoc: Float = 0.15f,
         val plan: PlanResult? = null,
         val error: String? = null,
         val busy: Boolean = false,
@@ -58,6 +59,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         val startSoc: Float,
         val maxChargeSoc: Float,
         val arrivalBufferSoc: Float,
+        val chargerArrivalSoc: Float,
     )
 
     private fun clearPlanState() {
@@ -122,6 +124,10 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(arrivalBufferSoc = v)
     }
 
+    fun setChargerArrivalSoc(v: Float) {
+        _state.value = _state.value.copy(chargerArrivalSoc = v)
+    }
+
     fun clearRoute() {
         _state.value = _state.value.copy(plan = null)
         clearPlanState()
@@ -158,7 +164,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         // snapshot the requested inputs; drop the result if the user edits them mid-plan
         val requested = PlanRequest(
             startLat, startLon, endLat, endLon,
-            startSoc, s.maxChargeSoc, s.arrivalBufferSoc,
+            startSoc, s.maxChargeSoc, s.arrivalBufferSoc, s.chargerArrivalSoc,
         )
         viewModelScope.launch {
             try {
@@ -178,6 +184,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                         startLat, startLon, endLat, endLon, startSoc.toDouble(),
                         maxChargeSoc = s.maxChargeSoc.toDouble(),
                         arrivalBufferSoc = s.arrivalBufferSoc.toDouble(),
+                        chargerArrivalSoc = s.chargerArrivalSoc.toDouble(),
                     )
                 }
             val now = _state.value
@@ -187,7 +194,8 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                 now.endLon.toDoubleOrNull() != requested.endLon ||
                 now.startSoc != s.startSoc ||
                 now.maxChargeSoc != requested.maxChargeSoc ||
-                now.arrivalBufferSoc != requested.arrivalBufferSoc
+                now.arrivalBufferSoc != requested.arrivalBufferSoc ||
+                now.chargerArrivalSoc != requested.chargerArrivalSoc
             if (stale) {
                 // inputs changed mid-plan: discard the result but release the spinner
                 _state.value = _state.value.copy(busy = false)
@@ -197,6 +205,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
             // remember the charging settings for background re-plans while navigating
             RouteState.maxChargeSoc = requested.maxChargeSoc.toDouble()
             RouteState.arrivalBufferSoc = requested.arrivalBufferSoc.toDouble()
+            RouteState.chargerArrivalSoc = requested.chargerArrivalSoc.toDouble()
             _state.value = _state.value.copy(busy = false, plan = result)
             } catch (e: Exception) {
                 _state.value = _state.value.copy(

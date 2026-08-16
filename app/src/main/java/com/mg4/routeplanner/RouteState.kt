@@ -22,4 +22,8 @@ object RouteState {
 
     @Volatile
     var arrivalBufferSoc: Double = 0.10
+
+    /** min SoC the car should arrive at a charging stop with */
+    @Volatile
+    var chargerArrivalSoc: Double = 0.15
 }

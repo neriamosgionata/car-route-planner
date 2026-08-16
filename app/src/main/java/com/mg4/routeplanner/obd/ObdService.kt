@@ -275,6 +275,7 @@ class ObdService : Service() {
                     startSoc = (socPct / 100.0).coerceIn(0.0, 1.0),
                     maxChargeSoc = RouteState.maxChargeSoc,
                     arrivalBufferSoc = RouteState.arrivalBufferSoc,
+                    chargerArrivalSoc = RouteState.chargerArrivalSoc,
                 )
                 // publish only if the plan wasn't replaced meanwhile (phone re-plan):
                 // live projections preserve the points instance, a fresh plan doesn't

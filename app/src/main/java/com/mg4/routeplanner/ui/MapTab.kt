@@ -991,17 +991,38 @@ fun MapTab(vm: PlanViewModel) {
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Icon(
+                    Icons.Filled.EvStation,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text("Charger min", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(0.2f))
+                Slider(
+                    value = state.chargerArrivalSoc,
+                    onValueChange = { vm.setChargerArrivalSoc(it) },
+                    onValueChangeFinished = { vm.clearRoute() },
+                    valueRange = 0.0f..0.30f,
+                    modifier = Modifier.weight(1f),
+                )
+                SoCValuePill("${(state.chargerArrivalSoc * 100).toInt()}%")
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(
                     Icons.Filled.Flag,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.tertiary,
                     modifier = Modifier.size(18.dp),
                 )
-                Text("Arrival", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(0.2f))
+                Text("Destination", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(0.2f))
                 Slider(
                     value = state.arrivalBufferSoc,
                     onValueChange = { vm.setArrivalBufferSoc(it) },
                     onValueChangeFinished = { vm.clearRoute() },
-                    valueRange = 0.05f..0.30f,
+                    valueRange = 0.0f..0.30f,
                     modifier = Modifier.weight(1f),
                 )
                 SoCValuePill("${(state.arrivalBufferSoc * 100).toInt()}%")
