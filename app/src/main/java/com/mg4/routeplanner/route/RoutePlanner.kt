@@ -653,12 +653,15 @@ class RoutePlanner(
 
             // EXACT target: charge only enough to arrive at the destination
             // with exactly the user's arrival buffer (no coarse ladder, no
-            // overshoot). Infeasible = even max charge can't reach it; the
-            // candidate is still kept as baseline so upstream backtracking
-            // (charging longer at an earlier stop) has something to work with.
+            // overshoot). Never below the arrival (no "discharge to charge").
+            // Infeasible (even max charge can't reach it): charge the MINIMUM
+            // and let backtracking (+10%) converge to just-enough — charging
+            // to max here would over-charge whenever downstream adds a stop.
             val exactTarget = socDropB + currentBuffer
-            val target = exactTarget.coerceIn(simA.arrivalSoc + 0.005, currentMaxCharge)
             val feasible = exactTarget <= currentMaxCharge + 0.001
+            val minCharge = simA.arrivalSoc + 0.005
+            val target = if (feasible) maxOf(exactTarget, minCharge)
+            else minOf(minCharge, currentMaxCharge)
             val chargeMin = model.chargeTimeMinutes(simA.arrivalSoc, target)
             val arrivalSec = legA.durationSec + chargeMin * 60 + legB.durationSec
             val detourKm = (legA.distanceM + legB.distanceM) / 1000.0 - remainingOrigM / 1000.0
