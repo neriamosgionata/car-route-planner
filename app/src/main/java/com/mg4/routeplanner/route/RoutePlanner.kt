@@ -437,7 +437,7 @@ class RoutePlanner(
                 var found: List<OcmClient.Charger>
                 do {
                     val key = "%.3f,%.3f,%d".format(p.lat, p.lon, radius.toInt())
-                    found = chargerCache[key] ?: ocm.nearby(p.lat, p.lon, radius).also { chargerCache[key] = it }
+                    found = chargerCache[key] ?: ocm.nearby(p.lat, p.lon, radius).chargers.also { chargerCache[key] = it }
                     radius += 4.0
                 } while (found.isEmpty() && radius <= maxRadius)
                 for (c in found) {

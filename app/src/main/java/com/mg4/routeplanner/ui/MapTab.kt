@@ -7,6 +7,7 @@ import android.graphics.Paint
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.focus.onFocusChanged
@@ -18,27 +19,45 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetScaffold
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.rememberBottomSheetScaffoldState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowUp
-import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.BatteryFull
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ElectricBolt
+import androidx.compose.material.icons.filled.EvStation
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.MyLocation
+import androidx.compose.material.icons.filled.Navigation
+import androidx.compose.material.icons.filled.Place
+import androidx.compose.material.icons.filled.Route
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.StopCircle
+import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.filled.TripOrigin
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -52,13 +71,21 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.roundToInt
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.maplibre.android.MapLibre
 import org.maplibre.android.annotations.IconFactory
 import org.maplibre.android.annotations.Marker
@@ -81,6 +108,7 @@ import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
 import com.mg4.routeplanner.RouteState
+import com.mg4.routeplanner.data.toCharger
 import com.mg4.routeplanner.route.PlanResult
 
 private const val OSM_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
@@ -91,6 +119,10 @@ private const val SRC_STOPS = "pt-stops"
 private const val SRC_ROUTE = "route"
 private const val SRC_MY_LOC = "pt-my-loc"
 private const val SRC_CHARGERS = "pt-chargers"
+private const val SRC_CAR = "pt-car"
+
+/** pin taps show the charger popup only at street-level zoom */
+private const val CHARGER_POPUP_MIN_ZOOM = 14.0
 
 /**
  * OSM map tab: tap/long-press to place start/destination, drag markers,
@@ -112,6 +144,8 @@ fun MapTab(vm: PlanViewModel) {
     }
     val scaffoldState = rememberBottomSheetScaffoldState(bottomSheetState = sheetState)
     val state by vm.state.collectAsState()
+    // drives recomposition when live OBD readings arrive (live SoC pill)
+    val obdReadings by com.mg4.routeplanner.obd.ObdState.readings.collectAsState()
     var pickMode by remember { mutableStateOf(PickMode.DESTINATION) }
     var maplibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var plan by remember { mutableStateOf<PlanResult?>(RouteState.plan) }
@@ -120,8 +154,8 @@ fun MapTab(vm: PlanViewModel) {
     var destMarker by remember { mutableStateOf<Marker?>(null) }
     var dragTarget by remember { mutableStateOf<String?>(null) }
     var showChargers by remember { mutableStateOf(true) }
-    var selectedCharger by remember { mutableStateOf<ChargerInfo?>(null) }
-    var lastChargerCenter by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+    var lastRenderState by remember { mutableStateOf<Triple<Double, Double, Double>?>(null) }
+    var chargerPopup by remember { mutableStateOf<Pair<ChargerInfo, androidx.compose.ui.geometry.Offset>?>(null) }
     val chargerScope = rememberCoroutineScope()
 
     // search
@@ -148,6 +182,30 @@ fun MapTab(vm: PlanViewModel) {
                     .build()
             )
         )
+    }
+
+    /** initial camera: my position zoomed out; Europe (centered) if no GPS fix */
+    fun initialCameraPosition(context: android.content.Context): Pair<CameraPosition, Pair<Double, Double>?> {
+        val loc = try {
+            val lm = context.getSystemService(android.content.Context.LOCATION_SERVICE) as android.location.LocationManager?
+            lm?.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER)
+                ?: lm?.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
+        } catch (_: SecurityException) {
+            null
+        }
+        return if (loc != null) {
+            val gps = loc.latitude to loc.longitude
+            CameraPosition.Builder()
+                .target(LatLng(loc.latitude, loc.longitude))
+                .zoom(6.0)
+                .build() to gps
+        } else {
+            // Europe view, zoomed out
+            CameraPosition.Builder()
+                .target(LatLng(50.0, 10.0))
+                .zoom(4.0)
+                .build() to null
+        }
     }
 
     /** selects "my current location" as start or destination per pick mode */
@@ -195,26 +253,100 @@ fun MapTab(vm: PlanViewModel) {
         if (!showChargers) return
         val center = map.cameraPosition.target ?: return
         val zoom = map.cameraPosition.zoom
-        val last = lastChargerCenter
-        if (last != null &&
-            com.mg4.routeplanner.data.GeoTools.distanceKm(last.first, last.second, center.latitude, center.longitude) < 3.0
-        ) return
-        lastChargerCenter = center.latitude to center.longitude
+        if (zoom < 2.5) return
+        // no move-gate here: the grid is center-clamped (≤ 12 cells) so any pan
+        // can expose uncovered area — the per-point coverage check is the dedupe
+        val plan = chargerFetchPlan(map, context).first
         chargerScope.launch {
-            val radius = when {
-                zoom < 7 -> 60.0
-                zoom < 9 -> 30.0
-                zoom < 11 -> 15.0
-                else -> 8.0
+            val store = com.mg4.routeplanner.data.ChargerStore
+            val dao = store.chargerDao
+            val coverageDao = store.coverageDao
+            val freshCoverage = coverageDao.coverageSince(System.currentTimeMillis() - com.mg4.routeplanner.data.ChargerStore.COVERAGE_FRESHNESS_MS)
+            val uncovered = plan.filter { (lat, lon, r) ->
+                freshCoverage.none { cov ->
+                    com.mg4.routeplanner.data.GeoTools.distanceKm(lat, lon, cov.centerLat, cov.centerLon) <= cov.radiusKm
+                }
             }
-            val chargers = try {
-                vm.fetchChargers(center.latitude, center.longitude, radius)
-            } catch (e: Exception) {
-                android.util.Log.w("Chargers", "fetch failed: ${e.message}")
-                emptyList()
+            android.util.Log.d("Chargers", "plan=${plan.size} uncovered=${uncovered.size} coverage=${freshCoverage.size}")
+            val now = System.currentTimeMillis()
+            val results = uncovered.map { (lat, lon, r) ->
+                async {
+                    Triple(lat, lon, r) to try {
+                        vm.fetchChargers(lat, lon, r, minPowerKw = 0.0, fastOnly = false, limit = 500)
+                    } catch (e: Exception) {
+                        android.util.Log.w("Chargers", "fetch failed: ${e.message}")
+                        null
+                    }
+                }
+            }.awaitAll()
+            var fetchedTotal = 0
+            results.forEach { (pt, fetched) ->
+                if (fetched != null) {
+                    fetchedTotal += fetched.size
+                    store.merge(fetched)
+                    // tombstones are only safe when one fetch owns the area:
+                    // a grid point's box overlaps its neighbors' circles and
+                    // would delete chargers those neighbors alone discovered
+                    if (plan.size == 1 && fetched.size < 500) {
+                        store.tombstoneCircle(fetched.map { it.id }, pt.first, pt.second, pt.third)
+                    }
+                    // coverage = the ACTUAL reach: a 500-cap fetch may only have
+                    // enumerated a fraction of the radius (claimed radius would
+                    // mark huge uncovered rings as done)
+                    val reach = (fetched.maxOfOrNull {
+                        com.mg4.routeplanner.data.GeoTools.distanceKm(pt.first, pt.second, it.latitude, it.longitude)
+                    } ?: 0.0).coerceIn(1.0, pt.third)
+                    coverageDao.insert(
+                        com.mg4.routeplanner.data.CoverageEntity(
+                            centerLat = pt.first,
+                            centerLon = pt.second,
+                            radiusKm = reach,
+                            fetchedAt = now,
+                            resultCount = fetched.size,
+                            exhaustive = fetched.size < 500,
+                        )
+                    )
+                }
             }
-            android.util.Log.d("Chargers", "fetched ${chargers.size} chargers radius=$radius")
-            placeChargers(map, chargers)
+            android.util.Log.d("Chargers", "fetched $fetchedTotal chargers db=${dao.count()}")
+            // render zoom-appropriate clusters / pins for the visible area
+            val camera = map.cameraPosition ?: return@launch
+            val center = camera.target ?: return@launch
+            val zoom = camera.zoom
+            if (zoom < 2.5) return@launch
+            val kmPerPx = 360.0 / (512.0 * Math.pow(2.0, zoom)) * 111.32 *
+                Math.cos(Math.toRadians(center.latitude)).coerceAtLeast(0.2)
+            val wKm = context.resources.displayMetrics.widthPixels * kmPerPx
+            val hKm = context.resources.displayMetrics.heightPixels * kmPerPx
+            val spanKm = Math.sqrt(wKm * wKm + hKm * hKm)
+            // skip when the view barely moved (pan < ~12% of the diagonal)
+            val last = lastRenderState
+            if (last != null &&
+                Math.abs(zoom - last.third) < 0.5 &&
+                com.mg4.routeplanner.data.GeoTools.distanceKm(last.first, last.second, center.latitude, center.longitude) < spanKm * 0.12
+            ) {
+                return@launch
+            }
+            lastRenderState = Triple(center.latitude, center.longitude, zoom)
+            val margin = 0.6
+            val latSpan = hKm * (1 + margin) / 111.32
+            val lonSpan = wKm * (1 + margin) / (111.32 * Math.cos(Math.toRadians(center.latitude)))
+            val lat0 = center.latitude - latSpan / 2
+            val lat1 = center.latitude + latSpan / 2
+            val lon0 = center.longitude - lonSpan / 2
+            val lon1 = center.longitude + lonSpan / 2
+            val features = withContext(kotlinx.coroutines.Dispatchers.Default) {
+                if (zoom >= CHARGER_POPUP_MIN_ZOOM) {
+                    dao.inBounds(lat0, lat1, lon0, lon1).map { it.toCharger().let(::pinFeature) }
+                } else {
+                    val cellKm = clusterCellKm(zoom)
+                    val latStep = cellKm / 111.32
+                    val lonStep = cellKm / (111.32 * Math.cos(Math.toRadians(center.latitude)))
+                    dao.clusterBy(lat0, lat1, lon0, lon1, latStep, lonStep).map(::clusterFeature)
+                }
+            }
+            android.util.Log.d("Chargers", "render zoom=$zoom features=${features.size}")
+            placeChargerFeatures(map, features)
         }
     }
 
@@ -269,10 +401,61 @@ fun MapTab(vm: PlanViewModel) {
     LaunchedEffect(state.plan) { plan = state.plan }
 
     // while navigating the OBD service rewrites RouteState.plan live; keep the map in sync
+    var navigating by remember { mutableStateOf(RouteState.navigating) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(5000)
             plan = RouteState.plan
+            navigating = RouteState.navigating
+        }
+    }
+
+    // navigating: follow the car along the route (position from driven km),
+    // zoomed + tilted like a satnav; pauses while the user touches the map
+    var followActive by remember { mutableStateOf(false) }
+    var userMoved by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(2000)
+            val p = plan
+            val nav = navigating
+            val obdConnected = com.mg4.routeplanner.obd.ObdState.readings.value.connected
+            val map = maplibreMap
+            if (map == null) continue
+            if (!nav || p == null || (!obdConnected && com.mg4.routeplanner.obd.ObdState.tripKmDriven < 0.5)) {
+                hideCar(map)
+                continue
+            }
+            val pos = carPositionAtKm(p, com.mg4.routeplanner.obd.ObdState.tripKmDriven)
+            if (pos == null) {
+                hideCar(map)
+                continue
+            }
+            placeCar(map, pos)
+            if (!userMoved && dragTarget == null) {
+                followActive = true
+                // target the camera BEHIND the car so the arrow renders in the
+                // upper map area — screen center is covered by the bottom sheet
+                val zoom = 16.5
+                val kmPerPx = 360.0 / (512.0 * Math.pow(2.0, zoom)) * 111.32 *
+                    Math.cos(Math.toRadians(pos.latitude)).coerceAtLeast(0.2)
+                val offsetKm = context.resources.displayMetrics.heightPixels * 0.12 * kmPerPx
+                val back = (pos.bearing + 180.0) % 360.0
+                val tLat = pos.latitude + offsetKm / 111.32 * Math.cos(Math.toRadians(back))
+                val tLon = pos.longitude +
+                    offsetKm / (111.32 * Math.cos(Math.toRadians(pos.latitude))) * Math.sin(Math.toRadians(back))
+                map.animateCamera(
+                    CameraUpdateFactory.newCameraPosition(
+                        CameraPosition.Builder()
+                            .target(LatLng(tLat, tLon))
+                            .zoom(zoom)
+                            .tilt(55.0)
+                            .bearing(pos.bearing)
+                            .build()
+                    ),
+                    1200,
+                )
+            }
         }
     }
 
@@ -333,6 +516,10 @@ fun MapTab(vm: PlanViewModel) {
             map.setStyle(Style.Builder().fromUri(OSM_STYLE_URL)) {
                 maplibreMap = map
                 installLayers(map)
+                // default view: current position zoomed out, or Europe if no fix
+                val (camera, gps) = initialCameraPosition(context)
+                map.setCameraPosition(camera)
+                if (gps != null) myLoc = gps
             }
 
             // place point on tap / long-press
@@ -347,11 +534,34 @@ fun MapTab(vm: PlanViewModel) {
                 true
             }
             map.addOnMapClickListener { latLng ->
-                val hit = chargerAt(map, latLng)
-                if (hit != null) {
-                    selectedCharger = hit
+                val screen = map.getProjection().toScreenLocation(latLng)
+                val f = runCatching {
+                    map.queryRenderedFeatures(screen, "pt-chargers-clusters", "pt-chargers-cluster-label", "pt-chargers-pins")
+                }.getOrDefault(emptyList()).firstOrNull()
+                if (f != null && f.hasProperty("count")) {
+                    // cluster tap: zoom into it (finer cells / pins appear)
+                    val pt = f.geometry() as? org.maplibre.geojson.Point
+                    val target = if (pt != null) LatLng(pt.latitude(), pt.longitude()) else latLng
+                    map.animateCamera(
+                        CameraUpdateFactory.newCameraPosition(
+                            CameraPosition.Builder()
+                                .target(target)
+                                .zoom((map.cameraPosition.zoom + 2.0).coerceAtMost(16.0))
+                                .build()
+                        )
+                    )
+                } else if (f != null) {
+                    // pin tap: popup only when REALLY zoomed in — below the
+                    // threshold a pin tap does nothing
+                    if (map.cameraPosition.zoom >= CHARGER_POPUP_MIN_ZOOM) {
+                        val info = chargerInfoFrom(f, latLng)
+                        val pos = map.getProjection().toScreenLocation(LatLng(info.latitude, info.longitude))
+                        chargerPopup = info to androidx.compose.ui.geometry.Offset(pos.x.toFloat(), pos.y.toFloat())
+                    } else {
+                        chargerPopup = null
+                    }
                 } else {
-                    selectedCharger = null
+                    chargerPopup = null
                     if (markerNear(map, latLng, startMarker, destMarker) == null) {
                         pickPoint(vm, latLng, pickMode)
                     }
@@ -361,6 +571,8 @@ fun MapTab(vm: PlanViewModel) {
 
             // drag: marker follows camera center; commit on camera idle
             map.addOnCameraMoveListener {
+                chargerPopup = null
+                if (!followActive && dragTarget == null) userMoved = true
                 val t = dragTarget ?: return@addOnCameraMoveListener
                 val center = map.cameraPosition.target ?: return@addOnCameraMoveListener
                 when (t) {
@@ -369,6 +581,8 @@ fun MapTab(vm: PlanViewModel) {
                 }
             }
             map.addOnCameraIdleListener {
+                followActive = false
+                userMoved = false
                 refreshChargers(map)
                 val t = dragTarget ?: return@addOnCameraIdleListener
                 val center = map.cameraPosition.target ?: return@addOnCameraIdleListener
@@ -399,7 +613,7 @@ fun MapTab(vm: PlanViewModel) {
         )
 
         maplibreMap?.let { map ->
-            MapOverlayUpdater(map = map, plan = plan, myLoc = myLoc)
+            MapOverlayUpdater(map = map, plan = plan, myLoc = myLoc, navigating = navigating)
         }
 
         // search bar + suggestions (top)
@@ -414,6 +628,16 @@ fun MapTab(vm: PlanViewModel) {
                 onValueChange = { query = it },
                 placeholder = { Text(if (pickMode == PickMode.START) "Search start location…" else "Search destination…") },
                 singleLine = true,
+                leadingIcon = {
+                    Icon(Icons.Filled.Search, contentDescription = "Search", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                },
+                trailingIcon = {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = { query = "" }) {
+                            Icon(Icons.Filled.Close, contentDescription = "Clear", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .onFocusChanged { searchFocused = it.isFocused },
@@ -426,11 +650,19 @@ fun MapTab(vm: PlanViewModel) {
                 ),
             )
             if (searching) {
-                Text(
-                    "Searching…",
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.background(MaterialTheme.colorScheme.surface),
-                )
+                Row(
+                    modifier = Modifier
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 2.dp,
+                    )
+                    Text("Searching…", style = MaterialTheme.typography.bodySmall)
+                }
             }
             if (searchFocused) {
                 Card(
@@ -438,25 +670,47 @@ fun MapTab(vm: PlanViewModel) {
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 ) {
                     Column {
-                        Text(
-                            "My current location",
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { myLocationOrAskPermission(thenApply = true) }
-                                .padding(12.dp),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        suggestions.forEach { place ->
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.MyLocation,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
                             Text(
-                                place.displayName,
+                                "My current location",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        suggestions.forEach { place ->
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable { applyPlace(place) }
-                                    .padding(12.dp),
-                                style = MaterialTheme.typography.bodyMedium,
-                                maxLines = 2,
-                            )
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                Icon(
+                                    Icons.Filled.Place,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    place.displayName,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 2,
+                                )
+                            }
                         }
                     }
                 }
@@ -470,7 +724,69 @@ fun MapTab(vm: PlanViewModel) {
                 .padding(16.dp)
                 .padding(top = 72.dp),
         ) {
-            Icon(Icons.Filled.LocationOn, contentDescription = "My location")
+            Icon(Icons.Filled.MyLocation, contentDescription = "My location")
+        }
+
+        SmallFloatingActionButton(
+            onClick = {
+                showChargers = !showChargers
+                chargerPopup = null
+                if (showChargers) {
+                    // coverage check in refreshChargers skips already-fetched cells
+                    maplibreMap?.let { refreshChargers(it) }
+                } else {
+                    lastRenderState = null
+                    chargerScope.launch {
+                        placeChargerFeatures(maplibreMap ?: return@launch, emptyList())
+                    }
+                }
+            },
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(16.dp)
+                .padding(top = 140.dp),
+            containerColor = if (showChargers) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+            contentColor = if (showChargers) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        ) {
+            Icon(Icons.Filled.EvStation, contentDescription = "Toggle chargers")
+        }
+
+        // charger popup card, anchored just above the tapped pin
+        val popup = chargerPopup
+        if (popup != null) {
+            var cardSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+            val screenW = context.resources.displayMetrics.widthPixels
+            ChargerPopupCard(
+                info = popup.first,
+                onClose = { chargerPopup = null },
+                onNavigate = {
+                    vm.setEnd(
+                        String.format(java.util.Locale.US, "%.6f", popup.first.latitude),
+                        String.format(java.util.Locale.US, "%.6f", popup.first.longitude),
+                        popup.first.name,
+                    )
+                    chargerPopup = null
+                    pickMode = PickMode.START
+                },
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .onSizeChanged { cardSize = it }
+                    .offset {
+                        androidx.compose.ui.unit.IntOffset(
+                            (popup.second.x - cardSize.width / 2f).roundToInt()
+                                .coerceIn(8, (screenW - cardSize.width - 8).coerceAtLeast(8)),
+                            (popup.second.y - cardSize.height - (12.dp.roundToPx())).coerceAtLeast(8f).roundToInt(),
+                        )
+                    },
+            )
         }
 
             }
@@ -497,9 +813,23 @@ fun MapTab(vm: PlanViewModel) {
             ) {
                 Button(
                     onClick = vm::plan,
-                    enabled = !state.busy,
-                    modifier = Modifier.weight(1f).height(36.dp),
+                    enabled = !state.busy && !navigating,
+                    modifier = Modifier.weight(1f).height(40.dp),
                 ) {
+                    if (state.busy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    } else {
+                        Icon(
+                            Icons.Filled.Route,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    androidx.compose.foundation.layout.Spacer(Modifier.width(8.dp))
                     Text(if (state.busy) "Planning…" else "Plan route", maxLines = 1)
                 }
             }
@@ -525,13 +855,29 @@ fun MapTab(vm: PlanViewModel) {
                             style = MaterialTheme.typography.bodySmall,
                         )
                     },
-                    modifier = Modifier.weight(1f).height(32.dp),
+                    leadingIcon = {
+                        Icon(
+                            Icons.Filled.TripOrigin,
+                            contentDescription = null,
+                            tint = if (pickMode == PickMode.START) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    modifier = Modifier.weight(1f).height(36.dp),
                 )
                 OutlinedButton(
                     onClick = { vm.swapStartEnd() },
-                    modifier = Modifier.height(32.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp),
-                ) { Text("Swap", maxLines = 1) }
+                    modifier = Modifier.height(36.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.SwapVert,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    androidx.compose.foundation.layout.Spacer(Modifier.width(4.dp))
+                    Text("Swap", maxLines = 1)
+                }
                 FilterChip(
                     selected = pickMode == PickMode.DESTINATION,
                     onClick = { pickMode = PickMode.DESTINATION },
@@ -543,58 +889,28 @@ fun MapTab(vm: PlanViewModel) {
                             style = MaterialTheme.typography.bodySmall,
                         )
                     },
-                    modifier = Modifier.weight(1f).height(32.dp),
+                    leadingIcon = {
+                        Icon(
+                            Icons.Filled.Place,
+                            contentDescription = null,
+                            tint = if (pickMode == PickMode.DESTINATION) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    modifier = Modifier.weight(1f).height(36.dp),
                 )
             }
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                // vehicle selector
-                var vehicleExpanded by remember { mutableStateOf(false) }
-                Box {
-                    OutlinedButton(
-                        onClick = { vehicleExpanded = true },
-                        modifier = Modifier.height(32.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp),
-                    ) {
-                        Text(state.vehicle.trim, maxLines = 1, style = MaterialTheme.typography.bodySmall)
-                    }
-                    DropdownMenu(expanded = vehicleExpanded, onDismissRequest = { vehicleExpanded = false }) {
-                        com.mg4.routeplanner.data.VehicleRegistry.profiles.forEach { p ->
-                            DropdownMenuItem(
-                                text = { Text(p.displayName, style = MaterialTheme.typography.bodySmall) },
-                                onClick = {
-                                    vehicleExpanded = false
-                                    vm.setVehicle(p.id)
-                                }
-                            )
-                        }
-                    }
-                }
-                FilterChip(
-                    selected = showChargers,
-                    onClick = {
-                        showChargers = !showChargers
-                        selectedCharger = null
-                        if (showChargers) {
-                            // force a fresh fetch regardless of camera movement
-                            lastChargerCenter = null
-                            maplibreMap?.let { refreshChargers(it) }
-                        } else {
-                            lastChargerCenter = null
-                            placeChargers(maplibreMap ?: return@FilterChip, emptyList())
-                        }
-                    },
-                    label = { Text("Chargers", style = MaterialTheme.typography.bodySmall) },
-                    modifier = Modifier.height(32.dp),
-                )
-                // start SoC
-                Text(
-                    "SoC ${(state.startSoc * 100).toInt()}%",
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.weight(0.4f),
+                // start SoC — live OBD value takes priority when fresh
+                Icon(
+                    Icons.Filled.BatteryFull,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
                 )
                 Slider(
                     value = state.startSoc,
@@ -603,13 +919,25 @@ fun MapTab(vm: PlanViewModel) {
                     valueRange = 0.05f..1f,
                     modifier = Modifier.weight(1f),
                 )
+                val liveSoc = com.mg4.routeplanner.obd.ObdState.liveSocFraction()
+                if (liveSoc != null) {
+                    SoCValuePill("${(liveSoc * 100).toInt()}% LIVE", live = true)
+                } else {
+                    SoCValuePill("${(state.startSoc * 100).toInt()}%")
+                }
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Max ${(state.maxChargeSoc * 100).toInt()}%", style = MaterialTheme.typography.bodySmall)
+                Icon(
+                    Icons.Filled.ElectricBolt,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text("Max", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(0.2f))
                 Slider(
                     value = state.maxChargeSoc,
                     onValueChange = { vm.setMaxChargeSoc(it) },
@@ -617,13 +945,20 @@ fun MapTab(vm: PlanViewModel) {
                     valueRange = 0.5f..0.95f,
                     modifier = Modifier.weight(1f),
                 )
+                SoCValuePill("${(state.maxChargeSoc * 100).toInt()}%")
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Arrival ${(state.arrivalBufferSoc * 100).toInt()}%", style = MaterialTheme.typography.bodySmall)
+                Icon(
+                    Icons.Filled.Flag,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text("Arrival", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(0.2f))
                 Slider(
                     value = state.arrivalBufferSoc,
                     onValueChange = { vm.setArrivalBufferSoc(it) },
@@ -631,8 +966,65 @@ fun MapTab(vm: PlanViewModel) {
                     valueRange = 0.05f..0.30f,
                     modifier = Modifier.weight(1f),
                 )
+                SoCValuePill("${(state.arrivalBufferSoc * 100).toInt()}%")
             }
-            if (state.plan != null) {
+            if (plan != null) {
+                if (!navigating) {
+                    Button(
+                        onClick = {
+                            vm.startNavigation()
+                            navigating = true
+                        },
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                    ) {
+                        Icon(
+                            Icons.Filled.Navigation,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        androidx.compose.foundation.layout.Spacer(Modifier.width(8.dp))
+                        Text("Start navigation", maxLines = 1)
+                    }
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(8.dp)
+                                    .background(MaterialTheme.colorScheme.primary, CircleShape)
+                            )
+                            Text(
+                                "Navigating",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                vm.stopNavigation()
+                                navigating = false
+                            },
+                            modifier = Modifier.height(36.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.StopCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            androidx.compose.foundation.layout.Spacer(Modifier.width(4.dp))
+                            Text("Stop", maxLines = 1)
+                        }
+                    }
+                }
                 OutlinedButton(
                     onClick = {
                         vm.setStart("", "")
@@ -651,73 +1043,103 @@ fun MapTab(vm: PlanViewModel) {
                 style = MaterialTheme.typography.bodySmall,
                 maxLines = 1,
             )
-            state.plan?.let { plan ->
-                Text(
-                    "%.0f km · %.0f min total · arrival %.0f%% SoC · ETA %s".format(
-                        plan.distanceKm,
-                        plan.durationMinutes,
-                        plan.arrivalSoc * 100,
-                        java.time.LocalTime.now()
-                            .plusMinutes(plan.durationMinutes.toLong())
-                            .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")),
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                )
-                var priorChargeMin = 0.0
-                plan.stops.take(3).forEach { stop ->
-                    // arrivalMinutes is drive time only: add charging time at earlier stops
-                    val eta = java.time.LocalTime.now()
-                        .plusMinutes(stop.arrivalMinutes.toLong() + priorChargeMin.toLong())
-                        .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))
-                    Text(
-                        "⛽ ${stop.name} — at ${stop.distanceFromStartKm.toInt()} km, " +
-                            "arrive ${(stop.arrivalSoc * 100).toInt()}%, charge ${stop.chargeMinutes.toInt()} min, " +
-                            "ETA $eta",
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                    )
-                    priorChargeMin += stop.chargeMinutes
-                }
-                if (plan.stops.size > 3) {
-                    Text("… +${plan.stops.size - 3} more stops", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-            selectedCharger?.let { info ->
+            plan?.let { p ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
                 ) {
-                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Route,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
                             Text(
-                                info.name,
+                                "%.0f km · %.0f min · arrive %.0f%% SoC · ETA %s".format(
+                                    p.distanceKm,
+                                    p.durationMinutes,
+                                    p.arrivalSoc * 100,
+                                    java.time.LocalTime.now()
+                                        .plusMinutes(p.durationMinutes.toLong())
+                                        .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")),
+                                ),
                                 style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 2,
+                                maxLines = 1,
                             )
-                            TextButton(onClick = { selectedCharger = null }) { Text("×") }
                         }
-                        Text(
-                            "${info.powerKw.toInt()} kW · ${info.connector}",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        TextButton(onClick = {
-                            vm.setEnd(
-                                "%.6f".format(info.latitude),
-                                "%.6f".format(info.longitude),
-                                info.name,
-                            )
-                            selectedCharger = null
-                            pickMode = PickMode.START
-                        }) {
-                            Text("Set as destination", style = MaterialTheme.typography.bodySmall)
+                        // long stop lists scroll within the card; the rest of
+                        // the sheet (buttons/sliders) stays fixed
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 240.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            p.stops.forEach { stop ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(
+                                        Icons.Filled.EvStation,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            stop.name,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            "at ${stop.distanceFromStartKm.toInt()} km · charge ${stop.chargeMinutes.toInt()} min",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    SoCBadge(stop.arrivalSoc)
+                                }
+                            }
                         }
                     }
                 }
             }
                 state.error?.let { err ->
-                    Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                err,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 3,
+                            )
+                        }
+                    }
                 }
             }
         },
@@ -731,7 +1153,114 @@ private fun pickPoint(vm: PlanViewModel, latLng: LatLng, mode: PickMode) {
     }
 }
 
+/** charger popup card, anchored to the tapped pin (shown only when zoomed in) */
+@Composable
+private fun ChargerPopupCard(
+    info: ChargerInfo,
+    onClose: () -> Unit,
+    onNavigate: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Card(
+        modifier = modifier.width(280.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.EvStation,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                androidx.compose.foundation.layout.Spacer(Modifier.width(8.dp))
+                Text(
+                    info.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                )
+                IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close", modifier = Modifier.size(16.dp))
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Text(
+                        "${info.powerKw.toInt()} kW",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
+                Text(info.connector, style = MaterialTheme.typography.bodySmall)
+            }
+            Button(
+                onClick = onNavigate,
+                modifier = Modifier.fillMaxWidth().height(36.dp),
+            ) {
+                Icon(
+                    Icons.Filled.Place,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                androidx.compose.foundation.layout.Spacer(Modifier.width(6.dp))
+                Text("Set as destination", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
 enum class PickMode { START, DESTINATION }
+
+/** small rounded pill showing a SoC value next to a slider; [live] = live OBD reading */
+@Composable
+private fun SoCValuePill(text: String, live: Boolean = false) {
+    Surface(
+        color = if (live) {
+            MaterialTheme.colorScheme.primaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerHighest
+        },
+        shape = RoundedCornerShape(8.dp),
+    ) {
+        Text(
+            text,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (live) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+    }
+}
+
+/** arrival-SoC badge: green (safe) / amber (tight) / red (below buffer) */
+@Composable
+private fun SoCBadge(soc: Double) {
+    val (bg, fg) = when {
+        soc >= 0.20 -> MaterialTheme.colorScheme.primaryContainer to MaterialTheme.colorScheme.onPrimaryContainer
+        soc >= 0.10 -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+        else -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+    }
+    Surface(color = bg, shape = RoundedCornerShape(8.dp)) {
+        Text(
+            "${(soc * 100).toInt()}%",
+            style = MaterialTheme.typography.labelMedium,
+            color = fg,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+    }
+}
 
 private fun markerNear(
     map: MapLibreMap,
@@ -797,9 +1326,20 @@ private class MarkerIcons(context: android.content.Context) {
 }
 
 @Composable
-private fun MapOverlayUpdater(map: MapLibreMap, plan: PlanResult?, myLoc: Pair<Double, Double>?) {
+private fun MapOverlayUpdater(
+    map: MapLibreMap,
+    plan: PlanResult?,
+    myLoc: Pair<Double, Double>?,
+    navigating: Boolean,
+) {
+    // live projections replace the PlanResult wrapper every poll but PRESERVE
+    // the points instance — only redraw when the geometry actually changed
+    var lastPoints by remember { mutableStateOf<List<com.mg4.routeplanner.route.RoutePoint>?>(null) }
     LaunchedEffect(plan) {
-        drawRoute(map, plan)
+        val pts = plan?.points
+        if (pts === lastPoints) return@LaunchedEffect
+        lastPoints = pts
+        drawRoute(map, plan, fitCamera = !navigating)
     }
     LaunchedEffect(myLoc) {
         if (myLoc != null) {
@@ -825,22 +1365,33 @@ private fun installLayers(map: MapLibreMap) {
             )
         )
     }
-    // chargers: small circles when zoomed out, big pins when zoomed in
+    // chargers: SQL-computed clusters at all zooms (features carry a "count"),
+    // individual pins only at street zoom (>= CHARGER_POPUP_MIN_ZOOM)
     style.addSource(GeoJsonSource(SRC_CHARGERS, FeatureCollection.fromFeatures(listOf())))
     style.addImage("charger-pin", chargerPinBitmap())
     style.addLayer(
-        CircleLayer("pt-chargers-circles", SRC_CHARGERS)
-            .withFilter(Expression.lt(Expression.zoom(), Expression.literal(11)))
+        CircleLayer("pt-chargers-clusters", SRC_CHARGERS)
             .withProperties(
                 PropertyFactory.circleColor(Color.rgb(0, 150, 136)),
-                PropertyFactory.circleRadius(4.5f),
+                PropertyFactory.circleRadius(18f),
                 PropertyFactory.circleStrokeColor(Color.WHITE),
-                PropertyFactory.circleStrokeWidth(1.5f),
+                PropertyFactory.circleStrokeWidth(2f),
+            )
+    )
+    style.addLayer(
+        SymbolLayer("pt-chargers-cluster-label", SRC_CHARGERS)
+            .withFilter(Expression.has("count"))
+            .withProperties(
+                PropertyFactory.textField(Expression.get("label")),
+                PropertyFactory.textSize(12f),
+                PropertyFactory.textColor(Color.WHITE),
+                PropertyFactory.textFont(arrayOf("Noto Sans Regular")),
+                PropertyFactory.textIgnorePlacement(true),
             )
     )
     style.addLayer(
         SymbolLayer("pt-chargers-pins", SRC_CHARGERS)
-            .withFilter(Expression.gte(Expression.zoom(), Expression.literal(11)))
+            .withFilter(Expression.not(Expression.has("count")))
             .withProperties(
                 PropertyFactory.iconImage("charger-pin"),
                 PropertyFactory.iconSize(1.15f),
@@ -856,20 +1407,60 @@ private fun installLayers(map: MapLibreMap) {
             PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
         )
     )
+    // navigating car arrow (rotated to the route bearing)
+    style.addImage("car-arrow", carArrowBitmap())
+    style.addSource(GeoJsonSource(SRC_CAR, FeatureCollection.fromFeatures(listOf())))
+    style.addLayer(
+        SymbolLayer("pt-car", SRC_CAR).withProperties(
+            PropertyFactory.iconImage("car-arrow"),
+            PropertyFactory.iconSize(1.1f),
+            PropertyFactory.iconRotate(Expression.get("bearing")),
+            PropertyFactory.iconAllowOverlap(true),
+            PropertyFactory.iconIgnorePlacement(true),
+        )
+    )
 }
 
-private fun placeChargers(map: MapLibreMap, chargers: List<com.mg4.routeplanner.data.net.OcmClient.Charger>) {
+private fun placeChargerFeatures(map: MapLibreMap, features: List<Feature>) {
     val source = map.style?.getSourceAs<GeoJsonSource>(SRC_CHARGERS) ?: return
-    val features = chargers.map { c ->
-        Feature.fromGeometry(Point.fromLngLat(c.longitude, c.latitude))
-            .apply {
-                addStringProperty("name", c.name)
-                addNumberProperty("power", c.powerKw)
-                addStringProperty("connector", c.connector)
-            }
-    }
-    source.setGeoJson(FeatureCollection.fromFeatures(features))
+    val fc = FeatureCollection.fromFeatures(features)
+    source.setGeoJson(fc)
 }
+
+/** cluster cell size in km for a zoom: finer cells as you zoom in */
+private fun clusterCellKm(zoom: Double): Double = when {
+    zoom < 5 -> 200.0
+    zoom < 6 -> 130.0
+    zoom < 7 -> 85.0
+    zoom < 8 -> 55.0
+    zoom < 9 -> 34.0
+    zoom < 10 -> 20.0
+    zoom < 11 -> 12.0
+    zoom < 12 -> 7.0
+    zoom < 13 -> 4.0
+    else -> 2.2
+}
+
+private fun clusterLabel(n: Int): String = when {
+    n >= 100000 -> "%.0fM".format(n / 1_000_000.0)
+    n >= 1000 -> "%.1fk".format(n / 1000.0)
+    else -> "$n"
+}
+
+private fun pinFeature(c: com.mg4.routeplanner.data.net.OcmClient.Charger): Feature =
+    Feature.fromGeometry(Point.fromLngLat(c.longitude, c.latitude))
+        .apply {
+            addStringProperty("name", c.name)
+            addNumberProperty("power", c.powerKw)
+            addStringProperty("connector", c.connector)
+        }
+
+private fun clusterFeature(c: com.mg4.routeplanner.data.ChargerCluster): Feature =
+    Feature.fromGeometry(Point.fromLngLat(c.lon, c.lat))
+        .apply {
+            addNumberProperty("count", c.n.toDouble())
+            addStringProperty("label", clusterLabel(c.n))
+        }
 
 /** teal teardrop pin with a lightning bolt, registered as "charger-pin" */
 private fun chargerPinBitmap(): Bitmap {
@@ -914,12 +1505,7 @@ private fun chargerPinBitmap(): Bitmap {
     return bmp
 }
 
-private fun chargerAt(map: MapLibreMap, latLng: LatLng): ChargerInfo? {
-    val screen = map.getProjection().toScreenLocation(latLng)
-    val features = runCatching {
-        map.queryRenderedFeatures(screen, "pt-chargers-circles", "pt-chargers-pins")
-    }.getOrDefault(emptyList())
-    val f = features.firstOrNull() ?: return null
+private fun chargerInfoFrom(f: Feature, latLng: LatLng): ChargerInfo {
     val name = f.getStringProperty("name") ?: "Charger"
     val power = (f.getNumberProperty("power") ?: 0.0).toDouble()
     val connector = f.getStringProperty("connector") ?: ""
@@ -945,7 +1531,100 @@ private fun placeCircle(map: MapLibreMap, sourceId: String, lat: Double, lon: Do
     source.setGeoJson(FeatureCollection.fromFeatures(listOf(Feature.fromGeometry(Point.fromLngLat(lon, lat)))))
 }
 
-private fun drawRoute(map: MapLibreMap, plan: PlanResult?) {
+data class CarPosition(val latitude: Double, val longitude: Double, val bearing: Double)
+
+private fun placeCar(map: MapLibreMap, pos: CarPosition) {
+    val source = map.style?.getSourceAs<GeoJsonSource>(SRC_CAR) ?: return
+    source.setGeoJson(
+        FeatureCollection.fromFeatures(
+            listOf(
+                Feature.fromGeometry(Point.fromLngLat(pos.longitude, pos.latitude))
+                    .apply { addNumberProperty("bearing", pos.bearing) }
+            )
+        )
+    )
+}
+
+private fun hideCar(map: MapLibreMap) {
+    val source = map.style?.getSourceAs<GeoJsonSource>(SRC_CAR) ?: return
+    source.setGeoJson(FeatureCollection.fromFeatures(listOf()))
+}
+
+/**
+ * Car position on the route at driven km: binary search the route points by
+ * cumulativeKm, interpolate, bearing from the segment heading.
+ */
+private fun carPositionAtKm(plan: PlanResult, km: Double): CarPosition? {
+    val pts = plan.points
+    if (pts.size < 2) return null
+    val d = km.coerceIn(0.0, pts.last().cumulativeKm)
+    var lo = 0
+    var hi = pts.size - 1
+    while (lo + 1 < hi) {
+        val mid = (lo + hi) / 2
+        if (pts[mid].cumulativeKm <= d) lo = mid else hi = mid
+    }
+    val a = pts[lo]
+    val b = pts[hi]
+    val segKm = (b.cumulativeKm - a.cumulativeKm).coerceAtLeast(1e-9)
+    val t = ((d - a.cumulativeKm) / segKm).coerceIn(0.0, 1.0)
+    // zero-length segment (duplicate points): pick the next distinct one for the heading
+    var bi = hi
+    while (bi < pts.size - 1 && pts[bi].latitude == pts[bi - 1].latitude && pts[bi].longitude == pts[bi - 1].longitude) {
+        bi++
+    }
+    return CarPosition(
+        latitude = a.latitude + (b.latitude - a.latitude) * t,
+        longitude = a.longitude + (b.longitude - a.longitude) * t,
+        bearing = bearingDeg(pts[bi - 1].latitude, pts[bi - 1].longitude, pts[bi].latitude, pts[bi].longitude),
+    )
+}
+
+private fun bearingDeg(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+    val dLon = Math.toRadians(lon2 - lon1)
+    val y = Math.sin(dLon) * Math.cos(Math.toRadians(lat2))
+    val x = Math.cos(Math.toRadians(lat1)) * Math.sin(Math.toRadians(lat2)) -
+        Math.sin(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.cos(dLon)
+    return (Math.toDegrees(Math.atan2(y, x)) + 360.0) % 360.0
+}
+
+/** satnav-style car arrow pointing up (bearing 0 = north; rotated via icon-rotate) */
+private fun carArrowBitmap(): Bitmap {
+    val w = 44
+    val h = 52
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val c = Canvas(bmp)
+    val cx = w / 2f
+    val cy = 16f
+    val r = 14f
+    // teardrop pointing up: circle head + triangle tail
+    val head = android.graphics.Path().apply {
+        addCircle(cx, cy, r, android.graphics.Path.Direction.CW)
+    }
+    val tail = android.graphics.Path().apply {
+        moveTo(cx, h - 1f)
+        lineTo(cx - 9f, cy + r - 2f)
+        lineTo(cx + 9f, cy + r - 2f)
+        close()
+    }
+    val outline = Paint().apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 5f
+        strokeJoin = Paint.Join.ROUND
+    }
+    c.drawPath(tail, outline)
+    c.drawPath(head, outline)
+    c.drawPath(tail, Paint().apply { color = Color.rgb(33, 150, 243); style = Paint.Style.FILL })
+    c.drawPath(head, Paint().apply { color = Color.rgb(33, 150, 243); style = Paint.Style.FILL })
+    // direction chevron (white)
+    val chevron = Paint().apply { color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 3.5f; strokeCap = Paint.Cap.ROUND }
+    c.drawLine(cx, cy - r * 0.35f, cx - r * 0.45f, cy + r * 0.25f, chevron)
+    c.drawLine(cx, cy - r * 0.35f, cx + r * 0.45f, cy + r * 0.25f, chevron)
+    return bmp
+}
+
+private fun drawRoute(map: MapLibreMap, plan: PlanResult?, fitCamera: Boolean = true) {
     val style = map.style ?: return
     val routeSource = style.getSourceAs<GeoJsonSource>(SRC_ROUTE) ?: return
     val stopsSource = style.getSourceAs<GeoJsonSource>(SRC_STOPS) ?: return
@@ -982,6 +1661,7 @@ private fun drawRoute(map: MapLibreMap, plan: PlanResult?) {
     val lonSpan = maxLon - minLon
     val latZoom = spanToZoom(latSpan, mapHeightPx = 1900.0)
     val lonZoom = spanToZoom(lonSpan, mapHeightPx = 1900.0)
+    if (!fitCamera) return
     val zoom = minOf(latZoom, lonZoom, 16.0).coerceAtLeast(3.0)
     val camera = CameraPosition.Builder()
         .target(LatLng((minLat + maxLat) / 2, (minLon + maxLon) / 2))
@@ -994,4 +1674,42 @@ private fun drawRoute(map: MapLibreMap, plan: PlanResult?) {
 private fun spanToZoom(spanDeg: Double, mapHeightPx: Double): Double {
     val effective = (spanDeg + 0.0005).coerceAtLeast(0.001)
     return Math.log(360.0 * mapHeightPx / (512.0 * effective)) / Math.log(2.0)
+}
+
+/**
+ * Grid of OCM fetch points covering the whole visible map. The OCM v3 API
+ * ignores the distance param in dense areas — it always returns the N nearest
+ * chargers (limit honored, e.g. 500 within ~30 km at Lurate). So a single
+ * center fetch only ever fills a small chunk of the screen; a grid of
+ * 30 km-radius points spaced 42 km covers it. Country-scale zooms fall back
+ * to one wide fetch (≤ 12 cells guard).
+ */
+private fun chargerFetchPlan(
+    map: MapLibreMap,
+    context: android.content.Context,
+): Pair<List<Triple<Double, Double, Double>>, Double> {
+    val center = map.cameraPosition.target ?: return emptyList<Triple<Double, Double, Double>>() to 0.0
+    val zoom = map.cameraPosition.zoom
+    val dm = context.resources.displayMetrics
+    val kmPerPx = 360.0 / (512.0 * Math.pow(2.0, zoom)) * 111.32 *
+        Math.cos(Math.toRadians(center.latitude)).coerceAtLeast(0.2)
+    val wKm = dm.widthPixels * kmPerPx
+    val hKm = dm.heightPixels * kmPerPx
+    val span = Math.sqrt(wKm * wKm + hKm * hKm) / 2.0
+    val radius = 30.0
+    val spacing = 42.0
+    // full grid when small; center-clamped 12-cell grid at regional zooms
+    val cols = Math.min(Math.ceil(wKm / spacing).toInt().coerceAtLeast(1), 4)
+    val rows = Math.min(Math.ceil(hKm / spacing).toInt().coerceAtLeast(1), 3)
+    val latPerKm = 1.0 / 111.32
+    val lonPerKm = 1.0 / (111.32 * Math.cos(Math.toRadians(center.latitude)))
+    val pts = ArrayList<Triple<Double, Double, Double>>(cols * rows)
+    for (r in 0 until rows) {
+        for (c in 0 until cols) {
+            val lat = center.latitude + (r - (rows - 1) / 2.0) * spacing * latPerKm
+            val lon = center.longitude + (c - (cols - 1) / 2.0) * spacing * lonPerKm
+            pts.add(Triple(lat, lon, radius))
+        }
+    }
+    return pts to span
 }

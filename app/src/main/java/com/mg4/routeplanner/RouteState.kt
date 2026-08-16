@@ -11,7 +11,7 @@ object RouteState {
     var plan: PlanResult? = null
 
     @Volatile
-    var vehicleId: String = "mg4-64"
+    var vehicleId: String = "mg4-xpower"
 
     @Volatile
     var navigating: Boolean = false

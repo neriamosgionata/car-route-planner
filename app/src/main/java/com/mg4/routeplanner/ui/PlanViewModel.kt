@@ -94,13 +94,20 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         Geocoder(NetClient()).search(query)
     }
 
-    /** fast chargers near a point (used by the map charger layer) */
-    suspend fun fetchChargers(lat: Double, lon: Double, radiusKm: Double): List<com.mg4.routeplanner.data.net.OcmClient.Charger> =
+    /** chargers near a point (used by the map charger layer) */
+    suspend fun fetchChargers(
+        lat: Double,
+        lon: Double,
+        radiusKm: Double,
+        minPowerKw: Double = 50.0,
+        fastOnly: Boolean = true,
+        limit: Int = 100,
+    ): List<com.mg4.routeplanner.data.net.OcmClient.Charger> =
         withContext(Dispatchers.IO) {
             OcmClient(
                 NetClient(),
                 com.mg4.routeplanner.data.EnvStore.get(com.mg4.routeplanner.data.EnvStore.KEY_OCM_API_KEY)
-            ).nearby(lat, lon, radiusKm)
+            ).nearby(lat, lon, radiusKm, minPowerKw, limit, fastOnly).chargers
         }
 
     fun setStartSoc(soc: Float) {
@@ -120,6 +127,17 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         clearPlanState()
     }
 
+    /** ABRP-style: flip the navigation flag; the OBD service picks up the
+     *  false→true edge, resets the trip anchor and starts live projection.
+     *  The UI polls RouteState.navigating (car app can also flip it). */
+    fun startNavigation() {
+        RouteState.navigating = true
+    }
+
+    fun stopNavigation() {
+        RouteState.navigating = false
+    }
+
     fun plan() {
         val s = _state.value
         val startLat = s.startLat.toDoubleOrNull()
@@ -130,7 +148,9 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
             _state.value = s.copy(error = "Start and destination must be valid lat,lon numbers")
             return
         }
-        if (s.startSoc <= 0f) {
+        // live OBD SoC takes priority over the slider when connected and fresh
+        val startSoc = com.mg4.routeplanner.obd.ObdState.liveSocFraction()?.toFloat() ?: s.startSoc
+        if (startSoc <= 0f) {
             _state.value = s.copy(error = "Start SoC must be > 0%")
             return
         }
@@ -138,7 +158,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         // snapshot the requested inputs; drop the result if the user edits them mid-plan
         val requested = PlanRequest(
             startLat, startLon, endLat, endLon,
-            s.startSoc, s.maxChargeSoc, s.arrivalBufferSoc,
+            startSoc, s.maxChargeSoc, s.arrivalBufferSoc,
         )
         viewModelScope.launch {
             try {
@@ -155,29 +175,29 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 val result = withContext(Dispatchers.IO) {
                     planner.plan(
-                        startLat, startLon, endLat, endLon, s.startSoc.toDouble(),
+                        startLat, startLon, endLat, endLon, startSoc.toDouble(),
                         maxChargeSoc = s.maxChargeSoc.toDouble(),
                         arrivalBufferSoc = s.arrivalBufferSoc.toDouble(),
                     )
                 }
-                val now = _state.value
-                val stale = now.startLat.toDoubleOrNull() != requested.startLat ||
-                    now.startLon.toDoubleOrNull() != requested.startLon ||
-                    now.endLat.toDoubleOrNull() != requested.endLat ||
-                    now.endLon.toDoubleOrNull() != requested.endLon ||
-                    now.startSoc != requested.startSoc ||
-                    now.maxChargeSoc != requested.maxChargeSoc ||
-                    now.arrivalBufferSoc != requested.arrivalBufferSoc
-                if (stale) {
-                    // inputs changed mid-plan: discard the result but release the spinner
-                    _state.value = _state.value.copy(busy = false)
-                    return@launch
-                }
-                RouteState.plan = result
-                // remember the charging settings for background re-plans while navigating
-                RouteState.maxChargeSoc = requested.maxChargeSoc.toDouble()
-                RouteState.arrivalBufferSoc = requested.arrivalBufferSoc.toDouble()
-                _state.value = _state.value.copy(busy = false, plan = result)
+            val now = _state.value
+            val stale = now.startLat.toDoubleOrNull() != requested.startLat ||
+                now.startLon.toDoubleOrNull() != requested.startLon ||
+                now.endLat.toDoubleOrNull() != requested.endLat ||
+                now.endLon.toDoubleOrNull() != requested.endLon ||
+                now.startSoc != s.startSoc ||
+                now.maxChargeSoc != requested.maxChargeSoc ||
+                now.arrivalBufferSoc != requested.arrivalBufferSoc
+            if (stale) {
+                // inputs changed mid-plan: discard the result but release the spinner
+                _state.value = _state.value.copy(busy = false)
+                return@launch
+            }
+            RouteState.plan = result
+            // remember the charging settings for background re-plans while navigating
+            RouteState.maxChargeSoc = requested.maxChargeSoc.toDouble()
+            RouteState.arrivalBufferSoc = requested.arrivalBufferSoc.toDouble()
+            _state.value = _state.value.copy(busy = false, plan = result)
             } catch (e: Exception) {
                 _state.value = _state.value.copy(
                     busy = false,

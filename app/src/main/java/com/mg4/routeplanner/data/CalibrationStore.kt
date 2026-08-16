@@ -15,17 +15,23 @@ class CalibrationStore(context: Context) {
 
     private val alpha = 0.05
 
+    companion object {
+        /** baseline "my typical consumption" (kWh/100 km) when the user set nothing */
+        const val DEFAULT_TYPICAL_KWH_PER_100KM = 15.5
+    }
+
     /** Bias multiplier applied to predicted consumption. 1.0 = model neutral. */
     fun bias(vehicleId: String): Double =
         prefs.getFloat("bias_$vehicleId", 1.0f).toDouble()
 
     /**
-     * User-set "my typical consumption" in kWh/100 km, or null = use the
-     * physics model as-is. The model is scaled so its flat-90 prediction
-     * matches this target; OBD-learned bias refines on top of it.
+     * User-set "my typical consumption" in kWh/100 km, or the default when
+     * unset. The model is scaled so its flat-90 prediction matches this
+     * target; OBD-learned bias refines on top of it.
      */
     fun typicalConsumptionKwhPer100km(vehicleId: String): Double? =
         prefs.getFloat("typical_$vehicleId", -1f).takeIf { it > 0f }?.toDouble()
+            ?: DEFAULT_TYPICAL_KWH_PER_100KM
 
     fun setTypicalConsumption(vehicleId: String, value: Double?) {
         if (value == null) {

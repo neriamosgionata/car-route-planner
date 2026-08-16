@@ -24,6 +24,21 @@ object ObdState {
     private val _readings = MutableStateFlow(Readings())
     val readings: StateFlow<Readings> = _readings.asStateFlow()
 
+    /** readings older than this are stale: live data stops taking priority */
+    const val LIVE_SOC_FRESH_MS = 15_000L
+
+    /**
+     * Current live battery SoC as a fraction (0..1) when the OBD link is
+     * connected AND the reading is fresh, else null. Callers (planner, UI)
+     * must prefer this over any user-provided value.
+     */
+    fun liveSocFraction(): Double? {
+        val r = _readings.value
+        if (!r.connected || r.soc == null) return null
+        if (System.currentTimeMillis() - r.lastUpdateMs > LIVE_SOC_FRESH_MS) return null
+        return r.soc / 100.0
+    }
+
     /** start-of-trip SoC captured when navigation begins */
     private val _tripStartSoc = MutableStateFlow<Double?>(null)
     val tripStartSoc: StateFlow<Double?> = _tripStartSoc.asStateFlow()

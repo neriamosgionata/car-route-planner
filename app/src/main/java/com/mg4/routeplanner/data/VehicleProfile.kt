@@ -54,7 +54,7 @@ object VehicleRegistry {
         batteryGrossKwh = 64.0,
         batteryUsableKwh = 61.0,
         wltpRangeKm = 435.0,
-        wltpConsumptionKwhPer100km = 14.0,
+        wltpConsumptionKwhPer100km = 16.6,
         massKg = 1685.0,
         cdaM2 = 0.62,
         rollingResistance = 0.010,
@@ -80,7 +80,7 @@ object VehicleRegistry {
         id = "mg4-xpower",
         trim = "XPower (AWD)",
         wltpRangeKm = 385.0,
-        wltpConsumptionKwhPer100km = 15.8,
+        wltpConsumptionKwhPer100km = 19.0,
         massKg = 2135.0,
         maxDcPowerKw = 150.0,
     )
@@ -91,7 +91,7 @@ object VehicleRegistry {
         batteryGrossKwh = 51.0,
         batteryUsableKwh = 48.0,
         wltpRangeKm = 350.0,
-        wltpConsumptionKwhPer100km = 15.0,
+        wltpConsumptionKwhPer100km = 17.0,
         massKg = 1655.0,
         maxDcPowerKw = 117.0,
         chargeCurve = listOf(
@@ -102,7 +102,7 @@ object VehicleRegistry {
         ),
     )
 
-    val profiles: List<VehicleProfile> = listOf(mg4Common, mg4XPower, mg451)
+    val profiles: List<VehicleProfile> = listOf(mg4XPower, mg4Common, mg451)
 
     fun byId(id: String): VehicleProfile = profiles.firstOrNull { it.id == id } ?: profiles.first()
 

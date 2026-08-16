@@ -25,13 +25,25 @@ class OcmClient(
         val connector: String,
     )
 
+    /**
+     * Fetch result: the filtered [chargers] plus the RAW API result count.
+     * The raw count is the truncation signal (== limit means the 500-nearest
+     * cap bound the reach) — the filtered count hides it because POIs without
+     * a power rating get dropped.
+     */
+    data class NearbyResult(
+        val chargers: List<Charger>,
+        val rawCount: Int,
+    )
+
     suspend fun nearby(
         lat: Double,
         lon: Double,
         radiusKm: Double,
         minPowerKw: Double = 50.0,
-        limit: Int = 50,
-    ): List<Charger> {
+        limit: Int = 100,
+        fastOnly: Boolean = true,
+    ): NearbyResult {
         if (apiKey.isBlank()) {
             throw IllegalStateException("Open Charge Map API key missing. Register one at openchargemap.org and set it in the app's Config tab.")
         }
@@ -53,7 +65,7 @@ class OcmClient(
                     val power = c.PowerKW ?: return@mapNotNull null
                     val isCcs = title.contains("ccs")
                     val isChademo = title.contains("chademo")
-                    if (!isCcs && !isChademo) return@mapNotNull null
+                    if (fastOnly && !isCcs && !isChademo) return@mapNotNull null
                     if (power < minPowerKw) return@mapNotNull null
                     Triple(
                         c.StatusType?.IsOperational ?: false,
@@ -76,7 +88,9 @@ class OcmClient(
                 .firstOrNull()
             if (best != null) result.add(best.third)
         }
-        return result
-            .sortedWith(compareByDescending<Charger> { it.isOperational }.thenByDescending { it.powerKw })
+        return NearbyResult(
+            chargers = result.sortedWith(compareByDescending<Charger> { it.isOperational }.thenByDescending { it.powerKw }),
+            rawCount = pois.size,
+        )
     }
 }
