@@ -17,7 +17,7 @@ adb shell am start -n com.mg4.routeplanner/.ui.MainActivity
 > **Workflow rule:** after creating a new app build (assembleDebug succeeds), ALWAYS auto-install it on the device (`./gradlew :app:installDebug` or `adb install -r`) in the same session, without waiting to be asked. The user wants every new build pushed to the device immediately.
 
 - Gradle 8.14.3 via sdkman (`gradle wrapper` regenerated the wrapper), AGP 8.11.1, Kotlin 2.1.20, compileSdk 36, minSdk 29 (Car App Library requires 29).
-- `JAVA_HOME` = `/usr/lib/jvm/java-17-openjdk-amd64` (set in `~/.bashrc`; sdkman owns Java/Gradle).
+- **JDK 17 is enforced repo-locally — no `JAVA_HOME` prefix needed**: the system `java-17-openjdk-amd64` was replaced by Java 25 (sdkman `current` → `25.0.4-tem`); Gradle 8.14.3 cannot run on Java 25 (support landed in Gradle 9.1) and AGP 8.11.1 fails with a bare `25.0.4` error. Fix committed in the repo: `gradle/gradle-daemon-jvm.properties` (`toolchainVersion=17`, generated via `./gradlew updateDaemonJvm --jvm-version=17`) + the `org.gradle.toolchains.foojay-resolver-convention` plugin in `settings.gradle.kts` (toolchain auto-provisioning). Plain `./gradlew ...` now auto-selects the sdkman Temurin 17 even when `java` on PATH is 25 (verified end-to-end). Regenerate the criteria after any Gradle wrapper bump.
 - `ANDROID_HOME=~/Android/Sdk` (cmdline-tools, platform-tools, platforms;android-36, build-tools;36.0.0).
 - Test device: Samsung Galaxy A34 (SM-A346B), USB-connected, authorized.
 
