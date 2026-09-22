@@ -494,12 +494,8 @@ fun MapTab(vm: PlanViewModel) {
         // area it leaves uncovered is what the fit should target
         val peekTopPx = (mapView.height - 84 * dm.density).toInt()
         val sheetTopPx = maxOf(sheetState.requireOffset().toInt(), peekTopPx)
-            .coerceAtLeast((dm.heightPixels * 0.35f).toInt())
-        fitRouteCamera(map, p, context, topUiPx, sheetTopPx, mapCenterYScreen(mapView))
-        // kick the render loop: on this device the map sometimes stops
-        // repainting mid-flight (the GL thread wedges); pause/resume restarts it
-        mapView.onPause()
-        mapView.onResume()
+            .coerceIn(0, mapView.height)
+        fitRouteCamera(map, p, context, topUiPx, sheetTopPx, mapView.width, mapView.height)
     }
 
     // while navigating the OBD service rewrites RouteState.plan live; keep the map in sync
@@ -653,8 +649,8 @@ fun MapTab(vm: PlanViewModel) {
         val topUiPx = if (topUiHeightPx > 0) topUiHeightPx else (340 * dm.density).toInt()
         val peekTopPx = (mapView.height - 84 * dm.density).toInt()
         val sheetTopPx = maxOf(sheetState.requireOffset().toInt(), peekTopPx)
-            .coerceAtLeast((dm.heightPixels * 0.35f).toInt())
-        val target = computeFitCamera(context, topUiPx, sheetTopPx, mapCenterYScreen(mapView), listOf(sLat to sLon, eLat to eLon)) ?: return@LaunchedEffect
+            .coerceIn(0, mapView.height)
+        val target = computeFitCamera(context, topUiPx, sheetTopPx, mapView.width, mapView.height, listOf(sLat to sLon, eLat to eLon)) ?: return@LaunchedEffect
         // NOTE: on the test A34 (MapLibre 11.13.5) a programmatic camera move
         // can leave the RENDER desynced (~0.3 zoom lower, pins/line not
         // painted) even though cameraPosition is correct — a device bug that
@@ -2010,53 +2006,53 @@ private fun drawRoute(map: MapLibreMap, plan: PlanResult?) {
  * bottom sheet ([sheetTopPx]). The old fit budgeted both axes to 1900 px and
  * ignored the sheet, so parts of the route were always cut off.
  */
-/**
- * The map view's vertical center in SCREEN coordinates — the camera target
- * renders there. Not the screen center: the mapView sits below the status bar
- * and above the bottom nav bar.
- */
-private fun mapCenterYScreen(mapView: android.view.View): Double {
-    val loc = IntArray(2)
-    mapView.getLocationOnScreen(loc)
-    return loc[1] + mapView.height / 2.0
-}
-
 private fun fitRouteCamera(
     map: MapLibreMap,
     plan: PlanResult,
     context: android.content.Context,
     topUiPx: Int,
     sheetTopPx: Int,
-    mapCenterYPx: Double,
+    mapWidthPx: Int,
+    mapHeightPx: Int,
 ) {
     val target = computeFitCamera(
-        context, topUiPx, sheetTopPx, mapCenterYPx,
+        context, topUiPx, sheetTopPx, mapWidthPx, mapHeightPx,
         plan.points.map { it.latitude to it.longitude },
     ) ?: return
-    // NO explicit duration: on MapLibre 11 here a camera update with a fixed
-    // short duration + a large zoom/pan delta freezes the render — the map
-    // keeps showing the last frame at the old camera while cameraPosition
-    // reports the new one. Without a duration MapLibre picks a flyTo-style
-    // timeline and renders it correctly (the pre-change fit worked this way).
-    map.animateCamera(CameraUpdateFactory.newCameraPosition(target))
+    // setCameraPosition (not animateCamera): the no-duration flyTo lands
+    // ~0.6 zoom short of the target on this device even though cameraPosition
+    // reports it, so the fitted trail ends up smaller/lower than the band.
+    // The synchronous setter renders exactly.
+    map.setCameraPosition(target)
 }
 
+/** web-mercator y for a latitude in degrees */
+private fun mercY(latDeg: Double): Double =
+    Math.log(Math.tan(Math.PI / 4.0 + Math.toRadians(latDeg) / 2.0))
+
+/** inverse of [mercY] */
+private fun invMercY(merc: Double): Double =
+    Math.toDegrees(2.0 * Math.atan(Math.exp(merc)) - Math.PI / 2.0)
+
 /**
- * Camera that fits the given (lat, lon) points into the visible band
- * (between the top UI and the sheet top). Shared by the plan fit and the
- * straight-line preview fit.
+ * Camera that fits the given (lat, lon) points into the VISIBLE band — between
+ * the bottom of the top UI ([topUiPx]) and the top of the sheet ([sheetTopPx]),
+ * with a pixel margin for the pin graphics. Everything is in MAP-VIEW-LOCAL
+ * coordinates (the band values come from the scaffold layout, which shares its
+ * origin with the map view; the camera target renders at `mapHeightPx / 2`).
  *
- * [mapCenterYPx] is the MAP VIEW's vertical center in screen coordinates
- * (mapView top + height/2) — the camera target renders there. It is NOT the
- * screen center: the mapView starts below the status bar and ends above the
- * bottom nav bar, so using `dm.heightPixels / 2` shifted the route ~150 px
- * out of the visible band and hid the pins under the search bar / sheet.
+ * The old versions mixed screen-space references (`dm.heightPixels / 2`,
+ * `getLocationOnScreen`) with the local band and padded the span by a factor
+ * instead of a real margin — the trail landed shifted out of the band and got
+ * cut off by the search bar / sheet. This uses an exact mercator offset and an
+ * explicit margin.
  */
 private fun computeFitCamera(
     context: android.content.Context,
     topUiPx: Int,
     sheetTopPx: Int,
-    mapCenterYPx: Double,
+    mapWidthPx: Int,
+    mapHeightPx: Int,
     pts: List<Pair<Double, Double>>,
 ): CameraPosition? {
     if (pts.size < 2) return null
@@ -2070,32 +2066,47 @@ private fun computeFitCamera(
         if (lon < minLon) minLon = lon
         if (lon > maxLon) maxLon = lon
     }
-    val dm = context.resources.displayMetrics
-    val d = dm.density
-    val padPx = 20 * d
-    val wBudget = dm.widthPixels - 2 * padPx
-    val hBudget = (sheetTopPx - topUiPx - padPx).coerceAtLeast(120f)
-    val lonSpan = (maxLon - minLon).coerceAtLeast(0.001) * 1.15
-    val lonZoom = Math.log(360.0 * wBudget / (512.0 * lonSpan)) / Math.log(2.0)
-    // vertical fit uses the true web-mercator span: the linear px/° formula is
-    // only valid at the equator — at lat 43.8 the 1/cos(43.8) = 1.38× stretch
-    // would render the route ~27% taller than the budget and clip its ends
-    val centerLat = (minLat + maxLat) / 2.0
-    val padLatHalf = (maxLat - minLat).coerceAtLeast(0.001) * 1.15 / 2.0
-    val mercMax = Math.log(Math.tan(Math.PI / 4.0 + (centerLat + padLatHalf) * Math.PI / 360.0))
-    val mercMin = Math.log(Math.tan(Math.PI / 4.0 + (centerLat - padLatHalf) * Math.PI / 360.0))
-    val latZoom = Math.log(hBudget * 2.0 * Math.PI / (512.0 * (mercMax - mercMin))) / Math.log(2.0)
-    val zoom = minOf(latZoom, lonZoom, 15.0).coerceAtLeast(2.5)
-    // center the route in the VISIBLE band, not the screen center: the camera
-    // targets a point `dy` px north of the route center so the route's center
-    // lands at the band's center (the sheet + top UI are off-center on screen)
-    val degPerPx = 360.0 / (512.0 * Math.pow(2.0, zoom))
-    val bandCenterY = (topUiPx + sheetTopPx) / 2.0
-    val screenCenterY = mapCenterYPx
-    // mercator compresses degrees-per-pixel by cos(φ): the pixel offset must be
-    // converted with that factor or the route center lands off-center in the band
-    val targetLat = centerLat + (bandCenterY - screenCenterY) * degPerPx * Math.cos(centerLat * Math.PI / 180.0)
+    val density = context.resources.displayMetrics.density
+    // MapLibre renders the world at `512 * 2^zoom` LOGICAL px, scaled by the
+    // pixel ratio (density) to device px — but the band sizes below are device
+    // px. Omitting this factor made every fit log2(density) ≈ 1.49 zoom units
+    // too zoomed in (2.8× on the A34/density 450), so the trail overflowed the
+    // band and the pins went off-screen. Verified against the rendered map:
+    // Zurich↔Genova anchors measured 92,180 px of world at zoom 6.0; the
+    // formula gives 512·2^6·2.8125 = 92,160.
+    val pixelRatio = density
+    // margin on every side: room for the start/dest pin graphics + breathing
+    // room. Proportional to the visible band (12%) so it scales with screen
+    // size, clamped to a sane pixel range.
+    val visibleH = (sheetTopPx - topUiPx).toFloat().coerceAtLeast(240f)
+    val marginPx = (0.12f * visibleH).coerceIn(28f * density, 96f * density)
+    val bandTop = topUiPx + marginPx
+    val bandBottom = (sheetTopPx - marginPx)
+        .coerceAtMost(mapHeightPx - marginPx)
+    val bandH = (bandBottom - bandTop).coerceAtLeast(120f)
+    val bandW = (mapWidthPx - 2f * marginPx).coerceAtLeast(120f)
+    // zoom so the bbox fits the band: mercator for the vertical span (the
+    // linear px/° formula overflows by 1/cos(φ) at high latitudes), linear
+    // in longitude for the horizontal
+    val mercSpan = (mercY(maxLat) - mercY(minLat)).coerceAtLeast(1e-6)
+    val lonSpan = (maxLon - minLon).coerceAtLeast(1e-6)
+    val zoomV = Math.log(bandH * 2.0 * Math.PI / (512.0 * pixelRatio * mercSpan)) / Math.log(2.0)
+    val zoomH = Math.log(bandW * 360.0 / (512.0 * pixelRatio * lonSpan)) / Math.log(2.0)
+    val zoom = minOf(zoomV, zoomH, 15.0).coerceAtLeast(2.5)
+    // center the bbox in the band: the camera target renders at the map view's
+    // center, so shift it by the mercator equivalent of (bandCenter - mapCenter)
+    val worldSize = 512.0 * Math.pow(2.0, zoom) * pixelRatio
+    val bboxCenterLat = (minLat + maxLat) / 2.0
+    val bandCenterY = (bandTop + bandBottom) / 2.0
+    val mapCenterY = mapHeightPx / 2.0
+    val targetMerc = mercY(bboxCenterLat) + (bandCenterY - mapCenterY) * 2.0 * Math.PI / worldSize
+    val targetLat = invMercY(targetMerc)
     val targetLon = (minLon + maxLon) / 2.0
+    android.util.Log.d(
+        "Fit",
+        "zoom=$zoom bandTop=$bandTop bandBottom=$bandBottom mapH=$mapHeightPx " +
+            "bbox=${minLat}..${maxLat}/${minLon}..${maxLon} target=$targetLat,$targetLon"
+    )
     return CameraPosition.Builder()
         .target(LatLng(targetLat, targetLon))
         .zoom(zoom)
