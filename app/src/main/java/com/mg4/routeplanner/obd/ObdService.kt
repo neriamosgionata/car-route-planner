@@ -81,6 +81,30 @@ internal fun isHvEnergyPlausible(hvKwh: Double, socKwh: Double): Boolean =
     hvKwh > 0.0 && socKwh > 0.0 && hvKwh > socKwh * 0.4 && hvKwh < socKwh * 2.5
 
 /**
+ * Background re-plan trigger: every [ObdService.REPLAN_EVERY_KM] driven, at
+ * least every [ObdService.REPLAN_EVERY_MIN] minutes (once a previous re-plan
+ * exists), or when the live consumption factor has drifted more than
+ * [ObdService.REPLAN_FACTOR_DRIFT] — the drift path needs
+ * [ObdService.REPLAN_MIN_KM] and (after the first re-plan)
+ * [ObdService.REPLAN_MIN_MIN] since the last attempt.
+ */
+internal fun shouldTriggerReplan(
+    kmSinceReplan: Double,
+    minutesSinceReplan: Double,
+    hasPreviousReplan: Boolean,
+    currentFactor: Double?,
+    previousFactor: Double?,
+): Boolean {
+    val kmDue = kmSinceReplan >= ObdService.REPLAN_EVERY_KM
+    val timeDue = hasPreviousReplan && minutesSinceReplan >= ObdService.REPLAN_EVERY_MIN
+    val drifted = currentFactor != null && previousFactor != null &&
+        abs(currentFactor - previousFactor) > ObdService.REPLAN_FACTOR_DRIFT &&
+        kmSinceReplan >= ObdService.REPLAN_MIN_KM &&
+        (!hasPreviousReplan || minutesSinceReplan >= ObdService.REPLAN_MIN_MIN)
+    return kmDue || timeDue || drifted
+}
+
+/**
  * Foreground service polling OBD PIDs at ~1 Hz while connected.
  */
 class ObdService : Service() {
@@ -302,15 +326,7 @@ class ObdService : Service() {
             if (navigating && RouteState.plan != null && !replanning) {
                 val kmSince = ObdState.tripKmDriven - lastReplanKm
                 val minSince = (System.currentTimeMillis() - lastReplanMs) / 60000.0
-                val prevFactor = lastReplanFactor
-                val drifted = curFactor != null && prevFactor != null &&
-                    abs(curFactor - prevFactor) > REPLAN_FACTOR_DRIFT &&
-                    kmSince >= REPLAN_MIN_KM &&
-                    (lastReplanKm == 0.0 || minSince >= REPLAN_MIN_MIN)
-                if (kmSince >= REPLAN_EVERY_KM ||
-                    (lastReplanKm > 0.0 && minSince >= REPLAN_EVERY_MIN) ||
-                    drifted
-                ) {
+                if (shouldTriggerReplan(kmSince, minSince, lastReplanKm > 0.0, curFactor, lastReplanFactor)) {
                     lastReplanFactor = curFactor
                     triggerReplan(soc, curFactor)
                 }

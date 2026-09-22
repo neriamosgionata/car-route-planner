@@ -116,4 +116,95 @@ class ObdStateTest {
         ObdState.resetTripDistance()
         assertEquals(0.0, ObdState.tripHvEnergyKwh, 1e-9)
     }
+
+    // --- live readings ---
+
+    private fun setLive(soc: Double? = null, tempC: Double? = null, ageMs: Long = 0) {
+        ObdState.update {
+            it.copy(
+                connected = true,
+                deviceName = "ELM327",
+                soc = soc,
+                batteryTempC = tempC,
+                lastUpdateMs = System.currentTimeMillis() - ageMs,
+            )
+        }
+    }
+
+    @Test
+    fun `fresh live SoC is reported as a fraction`() {
+        setLive(soc = 80.0)
+        assertEquals(0.8, ObdState.liveSocFraction()!!, 1e-9)
+    }
+
+    @Test
+    fun `stale and disconnected readings are ignored`() {
+        setLive(soc = 80.0, ageMs = ObdState.LIVE_SOC_FRESH_MS + 1)
+        assertNull(ObdState.liveSocFraction())
+        ObdState.setConnected(false)
+        setLive(soc = 80.0)
+        ObdState.setConnected(false)
+        assertNull(ObdState.liveSocFraction())
+    }
+
+    @Test
+    fun `live SoC is not clamped to the physical range`() {
+        setLive(soc = 120.0)
+        assertEquals(1.2, ObdState.liveSocFraction()!!, 1e-9)
+    }
+
+    @Test
+    fun `fresh pack temperature is reported and stale is ignored`() {
+        setLive(tempC = 22.5)
+        assertEquals(22.5, ObdState.livePackTempC()!!, 1e-9)
+        setLive(tempC = 22.5, ageMs = ObdState.LIVE_SOC_FRESH_MS + 1)
+        assertNull(ObdState.livePackTempC())
+    }
+
+    @Test
+    fun `disconnect drops readings and device name`() {
+        setLive(soc = 80.0)
+        ObdState.setConnected(false)
+        val r = ObdState.readings.value
+        assertEquals(false, r.connected)
+        assertNull(r.soc)
+        assertEquals("", r.deviceName)
+    }
+
+    @Test
+    fun `markTripStart records the anchor and the current SoC`() {
+        setLive(soc = 80.0)
+        ObdState.accumulateTrip(100.0, 36.0) // 1 km
+        ObdState.markTripStart()
+        assertEquals(100.0 * 36.0 / 3600.0, ObdState.tripAnchorKm, 1e-9)
+        assertEquals(80.0, ObdState.tripStartSoc.value!!, 1e-9)
+    }
+
+    @Test
+    fun `trip SoC drop is positive only`() {
+        setLive(soc = 80.0)
+        ObdState.markTripStart()
+        setLive(soc = 75.0)
+        assertEquals(0.05, ObdState.tripSocDropFraction()!!, 1e-9)
+        setLive(soc = 85.0)
+        assertNull(ObdState.tripSocDropFraction())
+    }
+
+    @Test
+    fun `resetTripSoc clears the anchor and history`() {
+        setLive(soc = 80.0)
+        ObdState.markTripStart()
+        ObdState.recordSocSample(1.0, 79.0)
+        ObdState.resetTripSoc()
+        assertNull(ObdState.tripStartSoc.value)
+        assertTrue(ObdState.socHistorySnapshot().isEmpty())
+    }
+
+    @Test
+    fun `average speed boundary is five seconds of moving time`() {
+        ObdState.accumulateTrip(100.0, 5.0)
+        assertNull(ObdState.tripAvgSpeedKmh)
+        ObdState.accumulateTrip(100.0, 0.001)
+        assertTrue(ObdState.tripAvgSpeedKmh != null)
+    }
 }
