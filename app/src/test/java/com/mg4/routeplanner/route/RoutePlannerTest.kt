@@ -4,6 +4,8 @@ import com.mg4.routeplanner.FakeCalibration
 import com.mg4.routeplanner.FakeChargerFinder
 import com.mg4.routeplanner.FakeElevationFetcher
 import com.mg4.routeplanner.FakeRouteFetcher
+import com.mg4.routeplanner.ProductionCalibration
+import com.mg4.routeplanner.data.Calibration
 import com.mg4.routeplanner.data.VehicleRegistry
 import com.mg4.routeplanner.testCharger
 import kotlinx.coroutines.test.runTest
@@ -21,10 +23,11 @@ class RoutePlannerTest {
         elevation: FakeElevationFetcher = FakeElevationFetcher(),
         chargers: List<com.mg4.routeplanner.data.net.OcmClient.Charger> = emptyList(),
         finderMaxCalls: Int = Int.MAX_VALUE,
+        calibration: Calibration = FakeCalibration(),
     ): Pair<RoutePlanner, FakeRouteFetcher> {
         val p = RoutePlanner(
             vehicle = vehicle,
-            calibration = FakeCalibration(),
+            calibration = calibration,
             osrm = routes,
             elevation = elevation,
             weatherClient = com.mg4.routeplanner.FakeWeatherFetcher(),
@@ -184,5 +187,48 @@ class RoutePlannerTest {
         val plan = p.planSimple(47.0, 51.047)
         assertEquals(1, plan.stops.size)
         assertTrue(elevation.calls.isNotEmpty())
+    }
+
+    @Test
+    fun `no charger anywhere fails and reports the widening step`() = runTest {
+        // threshold-crossing geometry with zero chargers: the whole search ladder
+        // (whole-leg probe -> widening to 40 km) must be exhausted before failing
+        val (p, _) = planner(chargers = emptyList())
+        val stages = mutableListOf<String>()
+        p.onProgress = { stages += it }
+        val error = runCatching { p.planSimple(47.0, 51.047) }.exceptionOrNull()
+        assertTrue("expected IllegalStateException, got $error", error is IllegalStateException)
+        val message = error?.message ?: ""
+        assertTrue("message=$message", message.contains("No reachable fast charger"))
+        assertTrue("message=$message", message.contains("15% charger-arrival minimum"))
+        val lowest = Regex("""\((\d+)% was the lowest the battery got\)""").find(message)
+        assertTrue("message=$message", lowest != null)
+        val lowestPct = lowest!!.groupValues[1].toInt()
+        assertTrue("lowest=$lowestPct message=$message", lowestPct in 0..15)
+        assertTrue("stages=$stages", stages.any { it.contains("Widening charger search to 40 km…") })
+    }
+
+    @Test
+    fun `production calibration scaling raises the commit charge target`() = runTest {
+        // ProductionCalibration scales the physics model to 15.5 kWh/100 km, so
+        // the predicted drop (and the exact charge target) must exceed the
+        // unscaled FakeCalibration prediction for the same one-stop plan.
+        // The charger sits at 49.35 so the exact target stays below the charge
+        // cap under both calibrations — with a longer onward leg the production
+        // target would exceed the cap and the planner would fall back to the
+        // infeasible-branch minimum charge instead of the scaled exact target.
+        val charger = testCharger(id = 1, name = "C1", latitude = 49.35, longitude = 8.0)
+        val (baselinePlanner, _) = planner(chargers = listOf(charger))
+        val baseline = baselinePlanner.planSimple(47.0, 51.047)
+        val (scaledPlanner, _) = planner(chargers = listOf(charger), calibration = ProductionCalibration())
+        val scaled = scaledPlanner.planSimple(47.0, 51.047)
+        assertEquals("stops=${scaled.stops}", 1, scaled.stops.size)
+        assertEquals("stops=${baseline.stops}", 1, baseline.stops.size)
+        val baseStop = baseline.stops.single()
+        val scaledStop = scaled.stops.single()
+        assertTrue(
+            "scaled target ${scaledStop.targetSoc} baseline ${baseStop.targetSoc}",
+            scaledStop.targetSoc > baseStop.targetSoc,
+        )
     }
 }

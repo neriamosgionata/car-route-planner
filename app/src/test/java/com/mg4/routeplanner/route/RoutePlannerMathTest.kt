@@ -27,16 +27,36 @@ class RoutePlannerMathTest {
     }
 
     @Test
-    fun `decimation emits one sample per accumulated step`() {
+    fun `decimation over-accumulates the span from the last emitted point`() {
         val coords = (0..50).map { 47.0 + it * 0.001 to 8.0 } // ~111 m per step
         val out = decimate(coords, stepMeters = 400.0)
-        // the accumulator measures from the last emitted sample, so the cadence
-        // quantizes to ~333 m segments on this input (pinned)
+        // the accumulator adds the FULL span from the last emitted point on every
+        // iteration (never the incremental gap), so the same span is counted
+        // multiple times: it over-accumulates and fires every 3rd 111 m point,
+        // i.e. ~333 m emitted segments -- coarser than one sample per stepMeters.
+        // Pinned by the count and the per-segment bounds below.
         assertEquals(18, out.size)
         for (i in 1 until out.size - 1) {
             val d = GeoTools.distanceKm(out[i - 1].first, out[i - 1].second, out[i].first, out[i].second)
             assertTrue("segment $i is ${d * 1000} m", d * 1000.0 >= 400.0 * 0.8)
             assertTrue("segment $i is ${d * 1000} m", d * 1000.0 <= 400.0 * 2.0)
+        }
+    }
+
+    @Test
+    fun `decimation of dense input emits shorter-than-step segments`() {
+        // ~55.6 m per point: the over-accumulation above makes the cadence
+        // coarser in POINTS but the emitted segments SHORTER in meters
+        // (every 4th point -> ~222 m, well below stepMeters). Real OSRM
+        // vertex spacing (20-100 m) lands in this regime. Count pinned.
+        val coords = (0..100).map { 47.0 + it * 0.0005 to 8.0 }
+        val out = decimate(coords, stepMeters = 400.0)
+        assertEquals(26, out.size)
+        val spacingM = GeoTools.distanceKm(coords[0].first, coords[0].second, coords[1].first, coords[1].second) * 1000.0
+        for (i in 1 until out.size - 1) {
+            val d = GeoTools.distanceKm(out[i - 1].first, out[i - 1].second, out[i].first, out[i].second)
+            assertTrue("segment $i is ${d * 1000} m", d * 1000.0 >= 4.0 * spacingM * 0.8)
+            assertTrue("segment $i is ${d * 1000} m", d * 1000.0 < 400.0)
         }
     }
 

@@ -33,8 +33,8 @@ class RouteStateTest {
     @Test
     fun `navigating starts false and charging settings carry the documented defaults`() {
         assertFalse(RouteState.navigating)
-        assertEquals(0.80, RouteState.maxChargeSoc, 1e-9)
-        assertEquals(0.10, RouteState.arrivalBufferSoc, 1e-9)
-        assertEquals(0.15, RouteState.chargerArrivalSoc, 1e-9)
+        assertEquals(RouteState.DEFAULT_MAX_CHARGE_SOC, RouteState.maxChargeSoc, 1e-9)
+        assertEquals(RouteState.DEFAULT_ARRIVAL_BUFFER_SOC, RouteState.arrivalBufferSoc, 1e-9)
+        assertEquals(RouteState.DEFAULT_CHARGER_ARRIVAL_SOC, RouteState.chargerArrivalSoc, 1e-9)
     }
 }

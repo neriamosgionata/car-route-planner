@@ -41,11 +41,11 @@ fun resetGlobals() {
     ObdState.resetTripSoc()
     ObdState.pidTestRequested = false
     RouteState.plan = null
-    RouteState.vehicleId = "mg4-xpower"
+    RouteState.vehicleId = RouteState.DEFAULT_VEHICLE_ID
     RouteState.navigating = false
-    RouteState.maxChargeSoc = 0.80
-    RouteState.arrivalBufferSoc = 0.10
-    RouteState.chargerArrivalSoc = 0.15
+    RouteState.maxChargeSoc = RouteState.DEFAULT_MAX_CHARGE_SOC
+    RouteState.arrivalBufferSoc = RouteState.DEFAULT_ARRIVAL_BUFFER_SOC
+    RouteState.chargerArrivalSoc = RouteState.DEFAULT_CHARGER_ARRIVAL_SOC
 }
 
 fun routePoint(
@@ -55,26 +55,6 @@ fun routePoint(
     cumulativeKm: Double = 0.0,
     soc: Double = 1.0,
 ) = RoutePoint(lat, lon, elevationM, cumulativeKm, soc)
-
-fun chargingStop(
-    km: Double = 100.0,
-    targetSoc: Double = 0.5,
-    arrivalSoc: Double = 0.15,
-    chargeMinutes: Double = 20.0,
-) = ChargingStop(
-    name = "Test charger",
-    latitude = 47.0,
-    longitude = 8.0,
-    powerKw = 150.0,
-    connector = "CCS",
-    arrivalSoc = arrivalSoc,
-    targetSoc = targetSoc,
-    chargeKwh = (targetSoc - arrivalSoc) * 60.0,
-    chargeMinutes = chargeMinutes,
-    distanceFromStartKm = km,
-    detourKm = 0.0,
-    arrivalMinutes = 60.0,
-)
 
 fun testCharger(
     id: Long = 1L,
