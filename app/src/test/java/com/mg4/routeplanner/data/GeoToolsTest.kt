@@ -68,4 +68,24 @@ class GeoToolsTest {
         val pts = GeoTools.decodePolyline("_{ssxA__h")
         assertTrue(pts.isEmpty())
     }
+
+    @Test
+    fun `bearingDeg returns cardinal bearings`() {
+        assertEquals(0.0, GeoTools.bearingDeg(47.0, 8.0, 48.0, 8.0), 1e-9)   // north
+        assertEquals(180.0, GeoTools.bearingDeg(48.0, 8.0, 47.0, 8.0), 1e-9) // south
+        assertEquals(90.0, GeoTools.bearingDeg(47.0, 8.0, 47.0, 9.0), 0.5)   // east
+        assertEquals(270.0, GeoTools.bearingDeg(47.0, 9.0, 47.0, 8.0), 0.5)  // west
+    }
+
+    @Test
+    fun `bearingDeg matches a known diagonal pair`() {
+        // Zurich main station -> Genova Brignole runs a little east of south
+        assertEquals(174.6, GeoTools.bearingDeg(47.3779, 8.5403, 44.4072, 8.9342), 0.5)
+    }
+
+    @Test
+    fun `bearingDeg stays within zero to 360 degrees`() {
+        val b = GeoTools.bearingDeg(47.0, 8.0, 47.0, 8.0)
+        assertTrue("bearing=$b", b >= 0.0 && b < 360.0)
+    }
 }

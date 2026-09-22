@@ -65,6 +65,8 @@ data class WeatherResponse(
 data class WeatherCurrent(
     val temperature_2m: Double? = null,
     val wind_speed_10m: Double? = null,
+    /** meteorological convention: degrees the wind blows FROM (0 = north) */
+    val wind_direction_10m: Double? = null,
 )
 
 @Serializable

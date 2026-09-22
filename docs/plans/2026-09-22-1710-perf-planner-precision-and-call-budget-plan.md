@@ -115,7 +115,7 @@ Outside this product's identity: user accounts, charger payments/price data, tur
 - KTD4. **Charge time is bounded by station power and includes stop overhead.** The charge-time integral runs on the minimum of the vehicle curve and the station's rating adjusted by a conservative delivery derate; a fixed per-stop setup constant joins the arrival-time objective. Ranking and ETA both use it.
 - KTD5. **The energy profile uses per-segment speeds with safe fallback.** Step durations/distances from the already-fetched route response are mapped onto the decimated samples (length-weighted) and clamped to a floor; when steps are absent, mismatched, or degenerate, the leg falls back to route-average speed. (session-settled: user-approved — chosen over route-average speed + raw DEM: removes the average-speed bias in the quadratic aero term.)
 - KTD6. **Elevation input is filtered before gain/loss accumulation.** A short median-then-moving-average filter runs on the sampled elevations, with a hysteresis threshold for sub-noise reversals; genuine monotone ramps keep their net gain (test-pinned).
-- KTD7. **Wind is projected, not scalar.** The weather fetch adds wind direction, which Open-Meteo reports as the direction the wind blows FROM (meteorological convention); the model projects the wind vector onto the segment bearing (signed, car-height factor) so tailwinds and crosswinds are represented; missing direction degrades to the current scalar behavior. The convention is pinned by an externally anchored fixture (northbound route, direction 0 ⇒ tailwind).
+- KTD7. **Wind is projected, not scalar.** The weather fetch adds wind direction, which Open-Meteo reports as the direction the wind blows FROM (meteorological convention); the model projects the wind vector onto the segment bearing (signed, car-height factor) so tailwinds and crosswinds are represented; missing direction degrades to the current scalar behavior. The convention is pinned by an externally anchored fixture (northbound route: direction 0 ⇒ headwind, direction 180 ⇒ tailwind).
 - KTD8. **Verification rides the existing JVM seams.** Fakes gain steps, table matrices, and a local charger source; an oracle test compares planner choice against exhaustive scoring over the fixture candidate set; pure helpers (limiter, speed mapping, elevation filter, ranking, qualification) carry the precision-critical tests, while Room DAO behavior is covered by device smoke plus pure helper tests.
 
 ### High-Level Technical Design
@@ -395,7 +395,7 @@ Call budget for a representative one-stop plan:
   - Apply per segment where segments have bearings; coarse paths keep the leg-level behavior.
 - **Patterns to follow:** `WeatherSample` plumbing; `GeoTools` pure helpers with tests.
 - **Test scenarios:**
-  - Pure headwind and pure tailwind produce energy above and below the no-wind baseline, including one fixture whose expected sign follows from the meteorological-FROM convention (northbound route, direction 0 ⇒ tailwind).
+  - Pure headwind and pure tailwind produce energy above and below the no-wind baseline, including one fixture whose expected sign follows from the meteorological-FROM convention (northbound route: direction 0 ⇒ headwind, direction 180 ⇒ tailwind).
   - Crosswind produces a positive drag term without a sign flip.
   - Missing wind direction falls back to today's scalar behavior (pinned equivalence).
   - Bearing helper: known coordinate pairs produce expected cardinal bearings.

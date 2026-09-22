@@ -18,6 +18,20 @@ object GeoTools {
     }
 
     /**
+     * Initial bearing from A to B in degrees: 0 = north, clockwise
+     * (90 = east, 180 = south, 270 = west). Great-circle initial course, so a
+     * constant-latitude due-east leg reads a touch under 90.
+     */
+    fun bearingDeg(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val phi1 = Math.toRadians(lat1)
+        val phi2 = Math.toRadians(lat2)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val y = sin(dLon) * cos(phi2)
+        val x = cos(phi1) * sin(phi2) - sin(phi1) * cos(phi2) * cos(dLon)
+        return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
+    }
+
+    /**
      * Decodes an OSRM polyline (precision 5 or 6) into (lat, lon) pairs.
      */
     fun decodePolyline(encoded: String, precision: Int = 6): List<Pair<Double, Double>> {

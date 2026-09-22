@@ -207,9 +207,16 @@ class FakeLocalChargerLookup(
     }
 }
 
-class FakeWeatherFetcher(private val tempC: Double = 20.0, private val windKmh: Double = 0.0) : WeatherFetcher {
+class FakeWeatherFetcher(
+    private val tempC: Double = 20.0,
+    private val windKmh: Double = 0.0,
+    /** Open-Meteo `wind_direction_10m`: degrees the wind blows FROM; null = absent */
+    private val windDirectionDeg: Double? = null,
+) : WeatherFetcher {
     override suspend fun current(lat: Double, lon: Double): WeatherResponse =
-        WeatherResponse(current = com.mg4.routeplanner.data.net.WeatherCurrent(tempC, windKmh))
+        WeatherResponse(
+            current = com.mg4.routeplanner.data.net.WeatherCurrent(tempC, windKmh, windDirectionDeg),
+        )
 }
 
 fun testPlan(

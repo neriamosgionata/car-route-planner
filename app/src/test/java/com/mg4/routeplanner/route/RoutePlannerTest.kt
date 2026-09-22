@@ -30,13 +30,14 @@ class RoutePlannerTest {
         calibration: Calibration = FakeCalibration(),
         finder: ChargerFinder = FakeChargerFinder(chargers, finderMaxCalls),
         vehicleProfile: VehicleProfile = vehicle,
+        weather: com.mg4.routeplanner.FakeWeatherFetcher = com.mg4.routeplanner.FakeWeatherFetcher(),
     ): Pair<RoutePlanner, FakeRouteFetcher> {
         val p = RoutePlanner(
             vehicle = vehicleProfile,
             calibration = calibration,
             osrm = routes,
             elevation = elevation,
-            weatherClient = com.mg4.routeplanner.FakeWeatherFetcher(),
+            weatherClient = weather,
             ocm = finder,
         )
         return p to routes
@@ -436,5 +437,77 @@ class RoutePlannerTest {
         val expected = ConsumptionModel(vehicle, FakeCalibration())
             .chargeTimeMinutes(stop.arrivalSoc, stop.targetSoc, 50.0) + vehicle.chargingSetupMinutes
         assertEquals(expected, stop.chargeMinutes, 1e-9)
+    }
+
+    /** tempC left null so the plan takes the real weather path instead of the scalar shortcut */
+    private suspend fun RoutePlanner.planWeather(
+        startLat: Double,
+        endLat: Double,
+        startSoc: Double = 1.0,
+    ) = plan(startLat, 8.0, endLat, 8.0, startSoc)
+
+    @Test
+    fun `northbound route meets wind from the north as a headwind`() = runTest {
+        // Anchored convention fixture (KTD7): Open-Meteo `wind_direction_10m` is
+        // the direction the wind blows FROM. Wind from the north (0 deg) blows
+        // toward the south, so a northbound car drives into it; wind from the
+        // south (180 deg) pushes from behind. Headwind must burn more energy.
+        val calm = planner(weather = com.mg4.routeplanner.FakeWeatherFetcher(20.0, 0.0))
+        val head = planner(weather = com.mg4.routeplanner.FakeWeatherFetcher(20.0, 30.0, 0.0))
+        val tail = planner(weather = com.mg4.routeplanner.FakeWeatherFetcher(20.0, 30.0, 180.0))
+        val calmPlan = calm.first.planWeather(47.0, 48.35)
+        val headPlan = head.first.planWeather(47.0, 48.35)
+        val tailPlan = tail.first.planWeather(47.0, 48.35)
+        assertTrue(
+            "head=${headPlan.arrivalSoc} calm=${calmPlan.arrivalSoc}",
+            headPlan.arrivalSoc < calmPlan.arrivalSoc,
+        )
+        assertTrue(
+            "tail=${tailPlan.arrivalSoc} calm=${calmPlan.arrivalSoc}",
+            tailPlan.arrivalSoc > calmPlan.arrivalSoc,
+        )
+        assertTrue(
+            "head=${headPlan.totalEnergyKwh} tail=${tailPlan.totalEnergyKwh}",
+            headPlan.totalEnergyKwh > tailPlan.totalEnergyKwh,
+        )
+    }
+
+    @Test
+    fun `crosswind raises energy without a sign flip`() = runTest {
+        // northbound car, wind from the east (90 deg) / west (270 deg): pure
+        // crosswind, same magnitude, so the two plans must match and both must
+        // consume more than calm
+        val calm = planner(weather = com.mg4.routeplanner.FakeWeatherFetcher(20.0, 0.0))
+        val east = planner(weather = com.mg4.routeplanner.FakeWeatherFetcher(20.0, 30.0, 90.0))
+        val west = planner(weather = com.mg4.routeplanner.FakeWeatherFetcher(20.0, 30.0, 270.0))
+        val calmPlan = calm.first.planWeather(47.0, 48.35)
+        val eastPlan = east.first.planWeather(47.0, 48.35)
+        val westPlan = west.first.planWeather(47.0, 48.35)
+        assertTrue(
+            "east=${eastPlan.arrivalSoc} calm=${calmPlan.arrivalSoc}",
+            eastPlan.arrivalSoc < calmPlan.arrivalSoc,
+        )
+        assertEquals(eastPlan.arrivalSoc, westPlan.arrivalSoc, 1e-9)
+    }
+
+    @Test
+    fun `weather without a wind direction matches the explicit scalar plan`() = runTest {
+        // Pinned equivalence (KTD7): a weather response with no
+        // `wind_direction_10m` keeps today's scalar behavior EXACTLY
+        // (surface wind x 0.5, positive = headwind)
+        val windKmh = 10.0
+        val (weatherPlanner, _) = planner(
+            weather = com.mg4.routeplanner.FakeWeatherFetcher(20.0, windKmh),
+        )
+        val weatherPlan = weatherPlanner.planWeather(47.0, 48.35)
+        val (scalarPlanner, _) = planner()
+        val scalarPlan = scalarPlanner.plan(
+            47.0, 8.0, 48.35, 8.0, 1.0,
+            tempC = 20.0,
+            headwindKmh = windKmh * 0.5,
+        )
+        assertEquals(scalarPlan.arrivalSoc, weatherPlan.arrivalSoc, 1e-9)
+        assertEquals(scalarPlan.totalEnergyKwh, weatherPlan.totalEnergyKwh, 1e-9)
+        assertEquals(scalarPlan.durationMinutes, weatherPlan.durationMinutes, 1e-9)
     }
 }

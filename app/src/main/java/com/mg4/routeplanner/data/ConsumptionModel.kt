@@ -1,5 +1,6 @@
 package com.mg4.routeplanner.data
 
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -105,22 +106,34 @@ class ConsumptionModel(
         elevationLossM: Double,
         tempC: Double,
         headwindKmh: Double,
+        crosswindKmh: Double = 0.0,
     ): Double {
         if (distanceKm <= 0.0) return 0.0
         // divide-by-speed guard (R6): for positive distance the physics uses at
         // least MIN_ENERGY_SPEED_KMH, so a stopped/crawling segment stays finite
-        val speed = max(speedKmh, MIN_ENERGY_SPEED_KMH)
-        val effectiveSpeed = speed + headwindKmh
-        val flatKwh = tractionKw(effectiveSpeed, tempC) / speed * distanceKm
+        val groundSpeed = max(speedKmh, MIN_ENERGY_SPEED_KMH)
+        // signed projection (KTD7): a tailwind can only reduce drag down to
+        // still air — a tailwind faster than the car cannot push it
+        val longitudinal = (groundSpeed + headwindKmh).coerceAtLeast(0.0)
+        val effectiveAirspeed = hypot(longitudinal, crosswindKmh)
+        val flatKwh = tractionKw(effectiveAirspeed, tempC) / groundSpeed * distanceKm
+        // lateral airspeed is not free: side drag adds a strictly positive
+        // term regardless of which side the wind comes from
+        val vLat = crosswindKmh / 3.6
+        val crossKwh = 0.5 * rho * vehicle.cdaM2 * vLat * vLat *
+            (distanceKm * 1000.0) / vehicle.drivetrainEfficiency / 3.6e6
         val gainKwh = vehicle.massKg * g * elevationGainM / (vehicle.drivetrainEfficiency * 3.6e6)
         val regenKwh = vehicle.massKg * g * elevationLossM * vehicle.regenEfficiency / 3.6e6
-        val total = (flatKwh + gainKwh - regenKwh) * coldBatteryFactor(tempC)
+        val total = (flatKwh + crossKwh + gainKwh - regenKwh) * coldBatteryFactor(tempC)
         return max(0.0, total)
     }
 
     /**
      * Energy (kWh) for a route segment.
-     * @param headwindKmh positive = against direction of travel
+     * @param headwindKmh signed longitudinal wind: positive = against direction
+     *   of travel, negative = tailwind
+     * @param crosswindKmh lateral airspeed magnitude, km/h; the side-drag term
+     *   squares it, so the sign is irrelevant
      */
     fun energyKwh(
         distanceKm: Double,
@@ -129,9 +142,12 @@ class ConsumptionModel(
         elevationLossM: Double,
         tempC: Double,
         headwindKmh: Double,
+        crosswindKmh: Double = 0.0,
     ): Double {
         if (distanceKm <= 0.0) return 0.0
-        val raw = rawEnergyKwh(distanceKm, speedKmh, elevationGainM, elevationLossM, tempC, headwindKmh)
+        val raw = rawEnergyKwh(
+            distanceKm, speedKmh, elevationGainM, elevationLossM, tempC, headwindKmh, crosswindKmh,
+        )
         // "my typical consumption" target scales the physics shape to the user's reality
         val target = calibration.typicalConsumptionKwhPer100km(vehicle.id)
         val typicalFactor = if (target != null && target > 0.0) {

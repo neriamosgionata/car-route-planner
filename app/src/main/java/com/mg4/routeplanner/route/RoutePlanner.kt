@@ -9,7 +9,15 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.sin
+
+/**
+ * Car-height correction on the surface wind once its direction is known
+ * (KTD7): Open-Meteo reports wind at 10 m, a car sits far lower.
+ */
+internal const val CAR_HEIGHT_WIND_FACTOR = 0.75
 
 data class RoutePoint(
     val latitude: Double,
@@ -502,7 +510,10 @@ class RoutePlanner(
             }
             WeatherSample(
                 tempC = w?.current?.temperature_2m ?: 20.0,
+                // scalar fallback when the response carries no direction
                 headwindKmh = w?.current?.wind_speed_10m?.times(0.5) ?: 0.0,
+                windSpeedKmh = w?.current?.wind_speed_10m ?: 0.0,
+                windDirectionDeg = w?.current?.wind_direction_10m,
             )
         }
 
@@ -565,8 +576,15 @@ class RoutePlanner(
                 samples[i].lat, samples[i].lon,
             )
             cumKmAt[i] = cumKmAt[i - 1] + stepKm
+            val wind = windFor(
+                samples[i - 1].lat, samples[i - 1].lon,
+                samples[i].lat, samples[i].lon,
+            )
             energyAt[i] = energyAt[i - 1] +
-                model.energyKwh(stepKm, speeds[i], 0.0, 0.0, weatherCurrent.tempC, weatherCurrent.headwindKmh)
+                model.energyKwh(
+                    stepKm, speeds[i], 0.0, 0.0,
+                    weatherCurrent.tempC, wind.headwindKmh, wind.crosswindKmh,
+                )
         }
         val profile = LegProfile(samples, energyAt, gainAt, lossAt, cumKmAt, avgSpeed)
         if (flatProfileCache.size < 128) flatProfileCache[route.geometry] = profile
@@ -611,7 +629,11 @@ class RoutePlanner(
 
             val legB = estimateLeg(probe.charger.latitude, probe.charger.longitude, endLat, endLon)
             val flatSpeed = simA.profile.avgSpeedKmh
-            val kwhPerKm = model.energyKwh(1.0, flatSpeed, 0.0, 0.0, weatherCurrent.tempC, weatherCurrent.headwindKmh)
+            val windB = windFor(probe.charger.latitude, probe.charger.longitude, endLat, endLon)
+            val kwhPerKm = model.energyKwh(
+                1.0, flatSpeed, 0.0, 0.0,
+                weatherCurrent.tempC, windB.headwindKmh, windB.crosswindKmh,
+            )
             val socDropB = (legB.distanceM / 1000.0) * kwhPerKm / usableKwh
             // detour measured against the route REMAINING from the departure point
             val remainingOrigM = aheadLegDistM - sim.profile.cumKmAt[probe.departureIndex] * 1000.0
@@ -714,7 +736,14 @@ class RoutePlanner(
             val elev = samples[i].elev
             val g = max(0.0, elev - prevElev)
             val l = max(0.0, prevElev - elev)
-            val e = model.energyKwh(stepKm, speeds[i], g, l, weatherCurrent.tempC, weatherCurrent.headwindKmh)
+            val wind = windFor(
+                samples[i - 1].lat, samples[i - 1].lon,
+                samples[i].lat, samples[i].lon,
+            )
+            val e = model.energyKwh(
+                stepKm, speeds[i], g, l,
+                weatherCurrent.tempC, wind.headwindKmh, wind.crosswindKmh,
+            )
             energyAt[i] = energyAt[i - 1] + e
             gainAt[i] = gainAt[i - 1] + g
             lossAt[i] = lossAt[i - 1] + l
@@ -757,5 +786,46 @@ class RoutePlanner(
         )
     }
 
-    private data class WeatherSample(val tempC: Double, val headwindKmh: Double)
+    /**
+     * Weather inputs for the energy model. When [windDirectionDeg] is present
+     * (Open-Meteo convention: the direction the wind blows FROM) each segment's
+     * signed headwind and lateral crosswind are projected from [windSpeedKmh]
+     * on the segment bearing. Without a direction the legacy scalar
+     * [headwindKmh] (surface wind x 0.5, positive = headwind) is applied to
+     * every segment unchanged.
+     */
+    private data class WeatherSample(
+        val tempC: Double,
+        val headwindKmh: Double,
+        val windSpeedKmh: Double = 0.0,
+        val windDirectionDeg: Double? = null,
+    )
+
+    /** signed headwind (+ = against travel) and lateral crosswind magnitude, km/h */
+    private data class WindComponents(val headwindKmh: Double, val crosswindKmh: Double)
+
+    /**
+     * Projects the wind vector onto one segment's heading (KTD7). Bearing is
+     * 0 = north, clockwise; the meteorological direction is where the wind
+     * comes FROM, so a northbound car (bearing 0) meets wind from 0 deg as a
+     * headwind and wind from 180 deg as a tailwind:
+     * `headwind = W * cos(direction - bearing)`.
+     */
+    private fun windFor(
+        fromLat: Double,
+        fromLon: Double,
+        toLat: Double,
+        toLon: Double,
+    ): WindComponents {
+        val w = weatherCurrent
+        val direction = w.windDirectionDeg
+            ?: return WindComponents(w.headwindKmh, 0.0)
+        val bearing = GeoTools.bearingDeg(fromLat, fromLon, toLat, toLon)
+        val surface = w.windSpeedKmh * CAR_HEIGHT_WIND_FACTOR
+        val relativeRad = Math.toRadians(direction - bearing)
+        return WindComponents(
+            headwindKmh = surface * cos(relativeRad),
+            crosswindKmh = surface * abs(sin(relativeRad)),
+        )
+    }
 }

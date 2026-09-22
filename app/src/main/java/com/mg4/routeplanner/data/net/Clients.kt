@@ -122,7 +122,7 @@ class WeatherClient(
 
     override suspend fun current(lat: Double, lon: Double): WeatherResponse {
         val url = "$base/v1/forecast?latitude=$lat&longitude=$lon" +
-            "&current=temperature_2m,wind_speed_10m&forecast_days=1"
+            "&current=temperature_2m,wind_speed_10m,wind_direction_10m&forecast_days=1"
         return net.getJson(url, WeatherResponse.serializer())
     }
 }

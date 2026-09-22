@@ -230,6 +230,62 @@ class ConsumptionModelTest {
     }
 
     @Test
+    fun `signed headwind raises energy and tailwind lowers it`() {
+        val m = model()
+        val calm = energy(m)
+        val head = m.energyKwh(100.0, 90.0, 0.0, 0.0, 20.0, 20.0)
+        val tail = m.energyKwh(100.0, 90.0, 0.0, 0.0, 20.0, -20.0)
+        assertTrue("head=$head calm=$calm", head > calm)
+        assertTrue("tail=$tail calm=$calm", tail < calm)
+        assertTrue("tail=$tail", tail > 0.0)
+    }
+
+    @Test
+    fun `a tailwind faster than the car cannot push it`() {
+        val m = model()
+        val mild = m.energyKwh(100.0, 90.0, 0.0, 0.0, 20.0, -25.0)
+        val absurd = m.energyKwh(100.0, 90.0, 0.0, 0.0, 20.0, -200.0)
+        assertTrue("energy=$absurd", absurd.isFinite())
+        assertTrue("absurd=$absurd mild=$mild", absurd < mild)
+        // at zero longitudinal airspeed only the accessory load is left
+        assertEquals(m.tractionKw(0.0, 20.0) / 90.0 * 100.0, absurd, 1e-9)
+    }
+
+    @Test
+    fun `crosswind adds drag with no sign flip`() {
+        val m = model()
+        val calm = energy(m)
+        val left = m.energyKwh(100.0, 90.0, 0.0, 0.0, 20.0, 0.0, 25.0)
+        val right = m.energyKwh(100.0, 90.0, 0.0, 0.0, 20.0, 0.0, -25.0)
+        assertTrue("left=$left calm=$calm", left > calm)
+        assertEquals(left, right, 1e-12)
+        // the lateral term is at least the side-drag force over the distance
+        // (the raised effective airspeed of the traction term adds on top)
+        val vLat = 25.0 / 3.6
+        val crossDragKwh = 0.5 * 1.225 * vehicle.cdaM2 * vLat * vLat * 100_000.0 /
+            vehicle.drivetrainEfficiency / 3.6e6
+        assertTrue("left=$left lower-bound=${calm + crossDragKwh}", left > calm + crossDragKwh)
+    }
+
+    @Test
+    fun `headwind and crosswind compound`() {
+        val m = model()
+        val head = m.energyKwh(100.0, 90.0, 0.0, 0.0, 20.0, 20.0)
+        val both = m.energyKwh(100.0, 90.0, 0.0, 0.0, 20.0, 20.0, 25.0)
+        assertTrue("both=$both head=$head", both > head)
+    }
+
+    @Test
+    fun `crosswind defaults to zero and keeps the legacy numbers`() {
+        val m = model()
+        assertEquals(
+            m.energyKwh(100.0, 90.0, 0.0, 0.0, 20.0, 15.0),
+            m.energyKwh(100.0, 90.0, 0.0, 0.0, 20.0, 15.0, 0.0),
+            1e-12,
+        )
+    }
+
+    @Test
     fun `flat-90 reference stays in the physical band and scales with the vehicle`() {
         val refs = VehicleRegistry.profiles.associate { it.id to modelFor(it).referenceKwhPer100km() }
         for ((id, ref) in refs) {
