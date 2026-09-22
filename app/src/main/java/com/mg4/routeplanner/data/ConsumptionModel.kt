@@ -15,6 +15,12 @@ class ConsumptionModel(
     private val rho = 1.225
     private val g = 9.81
 
+    companion object {
+        /** cold-pack DC derate: this factor at 0 °C, rising per °C to 1.0 at 10 °C */
+        const val CHARGE_DERATE_MIN = 0.55
+        const val CHARGE_DERATE_PER_C = 0.045
+    }
+
     /**
      * kW draw at flat road, given true airspeed (km/h) and temperature.
      */
@@ -145,7 +151,8 @@ class ConsumptionModel(
     fun chargePowerKw(soc: Double): Double {
         val base = baseChargePowerKw(soc)
         val packC = batteryTempOverrideC ?: return base
-        val tempFactor = (0.55 + 0.045 * packC).coerceIn(0.55, 1.0)
+        val tempFactor = (CHARGE_DERATE_MIN + CHARGE_DERATE_PER_C * packC)
+            .coerceIn(CHARGE_DERATE_MIN, 1.0)
         return base * tempFactor
     }
 

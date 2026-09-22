@@ -112,12 +112,12 @@ internal fun computeFitCamera(
         if (lon < minLon) minLon = lon
         if (lon > maxLon) maxLon = lon
     }
-    val pixelRatio = density
+    val d = density.toFloat()
     // margin on every side: room for the start/dest pin graphics + breathing
     // room. Proportional to the visible band (12%) so it scales with screen
     // size, clamped to a sane pixel range.
     val visibleH = (sheetTopPx - topUiPx).toFloat().coerceAtLeast(240f)
-    val marginPx = (0.12f * visibleH).coerceIn(28f * density.toFloat(), 96f * density.toFloat())
+    val marginPx = (0.12f * visibleH).coerceIn(28f * d, 96f * d)
     val bandTop = topUiPx + marginPx
     val bandBottom = (sheetTopPx - marginPx)
         .coerceAtMost(mapHeightPx - marginPx)
@@ -128,12 +128,12 @@ internal fun computeFitCamera(
     // in longitude for the horizontal
     val mercSpan = (mercY(maxLat) - mercY(minLat)).coerceAtLeast(1e-6)
     val lonSpan = (maxLon - minLon).coerceAtLeast(1e-6)
-    val zoomV = Math.log(bandH * 2.0 * Math.PI / (512.0 * pixelRatio * mercSpan)) / Math.log(2.0)
-    val zoomH = Math.log(bandW * 360.0 / (512.0 * pixelRatio * lonSpan)) / Math.log(2.0)
+    val zoomV = Math.log(bandH * 2.0 * Math.PI / (512.0 * density * mercSpan)) / Math.log(2.0)
+    val zoomH = Math.log(bandW * 360.0 / (512.0 * density * lonSpan)) / Math.log(2.0)
     val zoom = minOf(zoomV, zoomH, 15.0).coerceAtLeast(2.5)
     // center the bbox in the band: the camera target renders at the map view's
     // center, so shift it by the mercator equivalent of (bandCenter - mapCenter)
-    val worldSize = 512.0 * Math.pow(2.0, zoom) * pixelRatio
+    val worldSize = 512.0 * Math.pow(2.0, zoom) * density
     val bboxCenterLat = (minLat + maxLat) / 2.0
     val bandCenterY = (bandTop + bandBottom) / 2.0
     val mapCenterY = mapHeightPx / 2.0

@@ -89,13 +89,25 @@ class ConsumptionModelTest {
         val warm = model().apply { batteryTempOverrideC = 20.0 }
         val cold = model().apply { batteryTempOverrideC = 0.0 }
         assertEquals(mild.chargePowerKw(0.5), warm.chargePowerKw(0.5), 1e-9)
-        assertEquals(mild.chargePowerKw(0.5) * 0.55, cold.chargePowerKw(0.5), 1e-9)
+        assertEquals(
+            mild.chargePowerKw(0.5) * ConsumptionModel.CHARGE_DERATE_MIN,
+            cold.chargePowerKw(0.5),
+            1e-9,
+        )
         // charge time scales inversely with the derate
         assertEquals(
-            mild.chargeTimeMinutes(0.2, 0.8) / 0.55,
+            mild.chargeTimeMinutes(0.2, 0.8) / ConsumptionModel.CHARGE_DERATE_MIN,
             cold.chargeTimeMinutes(0.2, 0.8),
             1e-6,
         )
+    }
+
+    @Test
+    fun `pack temperature override equal to a cold ambient changes nothing`() {
+        val ambient = model().energyKwh(100.0, 90.0, 0.0, 0.0, 0.0, 0.0)
+        val override = model().apply { batteryTempOverrideC = 0.0 }
+            .energyKwh(100.0, 90.0, 0.0, 0.0, 0.0, 0.0)
+        assertEquals(ambient, override, 1e-12)
     }
 
     @Test

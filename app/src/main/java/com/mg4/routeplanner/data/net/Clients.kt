@@ -24,12 +24,15 @@ class OsrmClient(
     }
 }
 
+/** shared Open-Meteo host for the elevation and weather clients */
+private const val OPEN_METEO_BASE_URL = "https://api.open-meteo.com"
+
 /**
  * Open-Meteo elevation (free, no key).
  */
 class ElevationClient(
     private val net: NetClient,
-    baseUrl: String = "https://api.open-meteo.com",
+    baseUrl: String = OPEN_METEO_BASE_URL,
 ) : com.mg4.routeplanner.route.ElevationFetcher {
 
     private val base = baseUrl.trimEnd('/')
@@ -69,7 +72,7 @@ class ElevationClient(
  */
 class WeatherClient(
     private val net: NetClient,
-    baseUrl: String = "https://api.open-meteo.com",
+    baseUrl: String = OPEN_METEO_BASE_URL,
 ) : com.mg4.routeplanner.route.WeatherFetcher {
 
     private val base = baseUrl.trimEnd('/')

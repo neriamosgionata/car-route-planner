@@ -35,23 +35,21 @@ object ObdState {
      * connected AND the reading is fresh, else null. Callers (planner, UI)
      * must prefer this over any user-provided value.
      */
-    fun liveSocFraction(): Double? {
+    fun liveSocFraction(): Double? = freshReadings()?.soc?.let { it / 100.0 }
+
+    /** current readings only while the link is connected and the data is fresh */
+    private fun freshReadings(): Readings? {
         val r = _readings.value
-        if (!r.connected || r.soc == null) return null
+        if (!r.connected) return null
         if (System.currentTimeMillis() - r.lastUpdateMs > LIVE_SOC_FRESH_MS) return null
-        return r.soc / 100.0
+        return r
     }
 
     /**
      * Fresh live HV pack temperature (°C), or null when disconnected/stale.
      * Feeds the model's battery thermal load and cold-efficiency derate.
      */
-    fun livePackTempC(): Double? {
-        val r = _readings.value
-        if (!r.connected || r.batteryTempC == null) return null
-        if (System.currentTimeMillis() - r.lastUpdateMs > LIVE_SOC_FRESH_MS) return null
-        return r.batteryTempC
-    }
+    fun livePackTempC(): Double? = freshReadings()?.batteryTempC
 
     /** one (distance, SoC) pair of the trip: drives the windowed live factor */
     data class SocSample(val km: Double, val socPercent: Double)
