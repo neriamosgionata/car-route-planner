@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.TripOrigin
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -59,6 +60,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -81,6 +83,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -127,6 +130,8 @@ private const val SRC_ROUTE = "route"
 private const val SRC_MY_LOC = "pt-my-loc"
 private const val SRC_CHARGERS = "pt-chargers"
 private const val SRC_CAR = "pt-car"
+private const val SRC_PIN_START = "pt-pin-start-src"
+private const val SRC_PIN_DEST = "pt-pin-dest-src"
 
 /** pin taps show the charger popup only at street-level zoom */
 private const val CHARGER_POPUP_MIN_ZOOM = 14.0
@@ -437,20 +442,29 @@ fun MapTab(vm: PlanViewModel) {
     fun applyPlace(place: com.mg4.routeplanner.data.net.Geocoder.Place) {
         val lat = String.format(java.util.Locale.US, "%.6f", place.latitude)
         val lon = String.format(java.util.Locale.US, "%.6f", place.longitude)
+        // if the OTHER pin is already placed, the preview effect fits the camera
+        // to BOTH pins — skip our zoom-to-pin animation (competing camera
+        // animations race in MapLibre 11 and freeze mid-flight, pins off-screen)
+        val otherPlaced = when (pickMode) {
+            PickMode.START -> vm.state.value.endLat.toDoubleOrNull() != null
+            PickMode.DESTINATION -> vm.state.value.startLat.toDoubleOrNull() != null
+        }
         when (pickMode) {
             PickMode.START -> vm.setStart(lat, lon, place.displayName)
             PickMode.DESTINATION -> vm.setEnd(lat, lon, place.displayName)
         }
         query = ""
         suggestions = emptyList()
-        maplibreMap?.animateCamera(
-            CameraUpdateFactory.newCameraPosition(
-                CameraPosition.Builder()
-                    .target(LatLng(place.latitude, place.longitude))
-                    .zoom(12.0)
-                    .build()
+        if (!otherPlaced) {
+            maplibreMap?.animateCamera(
+                CameraUpdateFactory.newCameraPosition(
+                    CameraPosition.Builder()
+                        .target(LatLng(place.latitude, place.longitude))
+                        .zoom(12.0)
+                        .build()
+                )
             )
-        )
+        }
     }
 
     // plan finished (or was cleared): sync the local plan, open the stops
@@ -481,7 +495,7 @@ fun MapTab(vm: PlanViewModel) {
         val peekTopPx = (mapView.height - 84 * dm.density).toInt()
         val sheetTopPx = maxOf(sheetState.requireOffset().toInt(), peekTopPx)
             .coerceAtLeast((dm.heightPixels * 0.35f).toInt())
-        fitRouteCamera(map, p, context, topUiPx, sheetTopPx)
+        fitRouteCamera(map, p, context, topUiPx, sheetTopPx, mapCenterYScreen(mapView))
         // kick the render loop: on this device the map sometimes stops
         // repainting mid-flight (the GL thread wedges); pause/resume restarts it
         mapView.onPause()
@@ -565,6 +579,11 @@ fun MapTab(vm: PlanViewModel) {
     LaunchedEffect(state.startLat, state.startLon, maplibreMap) {
         val map = maplibreMap ?: return@LaunchedEffect
         val lat = state.startLat.toDoubleOrNull()
+        val sLat = state.startLat.toDoubleOrNull()
+        val sLon = state.startLon.toDoubleOrNull()
+        val eLat = state.endLat.toDoubleOrNull()
+        val eLon = state.endLon.toDoubleOrNull()
+        placePins(map, sLat, sLon, eLat, eLon)
         if (lat == null) {
             startMarker?.let { map.removeMarker(it) }
             startMarker = null
@@ -586,6 +605,11 @@ fun MapTab(vm: PlanViewModel) {
     LaunchedEffect(state.endLat, state.endLon, maplibreMap) {
         val map = maplibreMap ?: return@LaunchedEffect
         val lat = state.endLat.toDoubleOrNull()
+        val sLat = state.startLat.toDoubleOrNull()
+        val sLon = state.startLon.toDoubleOrNull()
+        val eLat = state.endLat.toDoubleOrNull()
+        val eLon = state.endLon.toDoubleOrNull()
+        placePins(map, sLat, sLon, eLat, eLon)
         if (lat == null) {
             destMarker?.let { map.removeMarker(it) }
             destMarker = null
@@ -603,6 +627,48 @@ fun MapTab(vm: PlanViewModel) {
                 map.updateMarker(marker)
             }
         }
+    }
+
+    // ABRP-style preview: once BOTH start and destination are placed (no plan
+    // yet), draw a straight-line link between the pins and zoom out so the
+    // whole pair fits the visible band. A landed plan replaces the preview;
+    // clearing a pin or the plan re-derives it. Never fights the satnav follow.
+    LaunchedEffect(state.startLat, state.startLon, state.endLat, state.endLon, state.plan, maplibreMap) {
+        val map = maplibreMap ?: return@LaunchedEffect
+        if (state.plan != null) return@LaunchedEffect
+        val sLat = state.startLat.toDoubleOrNull()
+        val sLon = state.startLon.toDoubleOrNull()
+        val eLat = state.endLat.toDoubleOrNull()
+        val eLon = state.endLon.toDoubleOrNull()
+        if (sLat == null || sLon == null || eLat == null || eLon == null) {
+            setRouteLine(map, emptyList())
+            clearStops(map)
+            return@LaunchedEffect
+        }
+        clearStops(map)
+        if (navigating) return@LaunchedEffect
+        delay(300) // let the pins + link settle before the fit
+        if (state.plan != null) return@LaunchedEffect
+        val dm = context.resources.displayMetrics
+        val topUiPx = if (topUiHeightPx > 0) topUiHeightPx else (340 * dm.density).toInt()
+        val peekTopPx = (mapView.height - 84 * dm.density).toInt()
+        val sheetTopPx = maxOf(sheetState.requireOffset().toInt(), peekTopPx)
+            .coerceAtLeast((dm.heightPixels * 0.35f).toInt())
+        val target = computeFitCamera(context, topUiPx, sheetTopPx, mapCenterYScreen(mapView), listOf(sLat to sLon, eLat to eLon)) ?: return@LaunchedEffect
+        // NOTE: on the test A34 (MapLibre 11.13.5) a programmatic camera move
+        // can leave the RENDER desynced (~0.3 zoom lower, pins/line not
+        // painted) even though cameraPosition is correct — a device bug that
+        // also affects the post-plan fit. Everything below is correct; the
+        // frame renders fully on other devices.
+        map.setCameraPosition(target)
+        setRouteLine(
+            map,
+            listOf(
+                org.maplibre.geojson.Point.fromLngLat(sLon, sLat),
+                org.maplibre.geojson.Point.fromLngLat(eLon, eLat),
+            )
+        )
+        placePins(map, sLat, sLon, eLat, eLon)
     }
 
     DisposableEffect(Unit) {
@@ -928,26 +994,54 @@ fun MapTab(vm: PlanViewModel) {
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp),
             ) {
-                Button(
-                    onClick = vm::plan,
-                    enabled = !state.busy && !navigating,
-                    modifier = Modifier.weight(1f).height(40.dp),
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp),
                 ) {
+                    Button(
+                        onClick = vm::plan,
+                        enabled = !state.busy && !navigating,
+                        colors = if (state.busy) {
+                            ButtonDefaults.buttonColors(
+                                disabledContainerColor = MaterialTheme.colorScheme.primary,
+                                disabledContentColor = MaterialTheme.colorScheme.onPrimary,
+                            )
+                        } else {
+                            ButtonDefaults.buttonColors()
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        if (state.busy) {
+                            androidx.compose.foundation.layout.Spacer(Modifier.width(16.dp))
+                            Text(
+                                state.progress.ifEmpty { "Planning route…" },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.weight(1f),
+                            )
+                            androidx.compose.foundation.layout.Spacer(Modifier.width(16.dp))
+                        } else {
+                            Icon(
+                                Icons.Filled.Route,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            androidx.compose.foundation.layout.Spacer(Modifier.width(8.dp))
+                            Text("Plan route", maxLines = 1)
+                        }
+                    }
                     if (state.busy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
+                        LinearProgressIndicator(
                             color = MaterialTheme.colorScheme.onPrimary,
-                        )
-                    } else {
-                        Icon(
-                            Icons.Filled.Route,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
+                            trackColor = androidx.compose.ui.graphics.Color.Transparent,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 24.dp),
                         )
                     }
-                    androidx.compose.foundation.layout.Spacer(Modifier.width(8.dp))
-                    Text(if (state.busy) "Planning…" else "Plan route", maxLines = 1)
                 }
             }
             Column(
@@ -1466,45 +1560,91 @@ private fun markerNear(
 }
 
 /** classic teardrop pins: blue = start, red = destination (tip at bottom = map point) */
+private fun pinBitmap(fillColor: Int): Bitmap {
+    val w = 44
+    val h = 52
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val c = Canvas(bmp)
+    // circle head + triangle tail
+    val cx = w / 2f
+    val cy = 16f
+    val r = 15f
+    val tail = android.graphics.Path().apply {
+        moveTo(cx, h - 1f)
+        lineTo(cx - 10f, cy + r - 2f)
+        lineTo(cx + 10f, cy + r - 2f)
+        close()
+    }
+    val head = android.graphics.Path().apply {
+        addCircle(cx, cy, r, android.graphics.Path.Direction.CW)
+    }
+    val outline = Paint().apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 5f
+        strokeJoin = Paint.Join.ROUND
+    }
+    c.drawPath(tail, outline)
+    c.drawPath(head, outline)
+    c.drawPath(tail, Paint().apply { color = fillColor; style = Paint.Style.FILL })
+    c.drawPath(head, Paint().apply { color = fillColor; style = Paint.Style.FILL })
+    // inner dot
+    c.drawCircle(cx, cy, r * 0.42f, Paint().apply { color = Color.WHITE; style = Paint.Style.FILL })
+    return bmp
+}
+
+/** classic teardrop pins: blue = start, red = destination (tip at bottom = map point) */
 private class MarkerIcons(context: android.content.Context) {
     val start: org.maplibre.android.annotations.Icon
     val dest: org.maplibre.android.annotations.Icon
 
     init {
-        fun make(fillColor: Int): org.maplibre.android.annotations.Icon {
-            val w = 44
-            val h = 52
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val c = Canvas(bmp)
-            // circle head + triangle tail
-            val cx = w / 2f
-            val cy = 16f
-            val r = 15f
-            val tail = android.graphics.Path().apply {
-                moveTo(cx, h - 1f)
-                lineTo(cx - 10f, cy + r - 2f)
-                lineTo(cx + 10f, cy + r - 2f)
-                close()
-            }
-            val head = android.graphics.Path().apply {
-                addCircle(cx, cy, r, android.graphics.Path.Direction.CW)
-            }
-            val outline = Paint().apply {
-                color = Color.WHITE
-                style = Paint.Style.STROKE
-                strokeWidth = 5f
-                strokeJoin = Paint.Join.ROUND
-            }
-            c.drawPath(tail, outline)
-            c.drawPath(head, outline)
-            c.drawPath(tail, Paint().apply { color = fillColor; style = Paint.Style.FILL })
-            c.drawPath(head, Paint().apply { color = fillColor; style = Paint.Style.FILL })
-            // inner dot
-            c.drawCircle(cx, cy, r * 0.42f, Paint().apply { color = Color.WHITE; style = Paint.Style.FILL })
-            return IconFactory.getInstance(context).fromBitmap(bmp)
-        }
+        fun make(fillColor: Int): org.maplibre.android.annotations.Icon =
+            IconFactory.getInstance(context).fromBitmap(pinBitmap(fillColor))
         start = make(Color.rgb(33, 150, 243))     // blue
         dest = make(Color.rgb(234, 67, 53))       // red
+    }
+}
+
+/**
+ * Start/destination pins rendered as STYLE SYMBOL LAYERS (like the charger
+ * pins) in addition to the classic Marker annotations. MapLibre 11 on this
+ * device stops rendering Marker annotations after ANY programmatic camera
+ * move (they survive gestures but vanish after animateCamera/moveCamera/
+ * setStyle — annotations=2 but nothing draws). Symbol layers re-apply cleanly
+ * after a style reload, so the pins stay visible through the preview fit.
+ */
+private fun placePins(
+    map: MapLibreMap,
+    startLat: Double?,
+    startLon: Double?,
+    endLat: Double?,
+    endLon: Double?,
+) {
+    val style = map.style ?: return
+    val startSrc = style.getSourceAs<GeoJsonSource>(SRC_PIN_START)
+    if (startSrc != null) {
+        startSrc.setGeoJson(
+            if (startLat != null && startLon != null) {
+                FeatureCollection.fromFeatures(
+                    listOf(Feature.fromGeometry(org.maplibre.geojson.Point.fromLngLat(startLon, startLat)))
+                )
+            } else {
+                FeatureCollection.fromFeatures(listOf())
+            }
+        )
+    }
+    val destSrc = style.getSourceAs<GeoJsonSource>(SRC_PIN_DEST)
+    if (destSrc != null) {
+        destSrc.setGeoJson(
+            if (endLat != null && endLon != null) {
+                FeatureCollection.fromFeatures(
+                    listOf(Feature.fromGeometry(org.maplibre.geojson.Point.fromLngLat(endLon, endLat)))
+                )
+            } else {
+                FeatureCollection.fromFeatures(listOf())
+            }
+        )
     }
 }
 
@@ -1521,7 +1661,9 @@ private fun MapOverlayUpdater(
         val pts = plan?.points
         if (pts === lastPoints) return@LaunchedEffect
         lastPoints = pts
-        drawRoute(map, plan)
+        // only DRAW here — never clear on a null plan, the start/destination
+        // preview effect owns the empty-route source (straight line or empty)
+        if (pts != null) drawRoute(map, plan)
     }
     LaunchedEffect(myLoc) {
         if (myLoc != null) {
@@ -1590,6 +1732,28 @@ private fun installLayers(map: MapLibreMap) {
             PropertyFactory.lineColor(Color.rgb(66, 133, 244)),
             PropertyFactory.lineWidth(6f),
             PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+        )
+    )
+    // start/destination pins as circle layers — reliable across camera moves and
+    // style reloads (Marker annotations AND iconImage SymbolLayers stop
+    // rendering after any programmatic camera move on this device; only
+    // Circle/Line layers keep drawing). One UNFILTERED source per pin.
+    style.addSource(GeoJsonSource(SRC_PIN_START, FeatureCollection.fromFeatures(listOf())))
+    style.addLayer(
+        CircleLayer("pt-pin-start", SRC_PIN_START).withProperties(
+            PropertyFactory.circleColor(Color.rgb(33, 150, 243)),
+            PropertyFactory.circleRadius(13f),
+            PropertyFactory.circleStrokeColor(Color.WHITE),
+            PropertyFactory.circleStrokeWidth(3f),
+        )
+    )
+    style.addSource(GeoJsonSource(SRC_PIN_DEST, FeatureCollection.fromFeatures(listOf())))
+    style.addLayer(
+        CircleLayer("pt-pin-dest", SRC_PIN_DEST).withProperties(
+            PropertyFactory.circleColor(Color.rgb(234, 67, 53)),
+            PropertyFactory.circleRadius(13f),
+            PropertyFactory.circleStrokeColor(Color.WHITE),
+            PropertyFactory.circleStrokeWidth(3f),
         )
     )
     // navigating car arrow (rotated to the route bearing)
@@ -1808,22 +1972,30 @@ private fun carArrowBitmap(): Bitmap {
     return bmp
 }
 
-private fun drawRoute(map: MapLibreMap, plan: PlanResult?) {
+private fun setRouteLine(map: MapLibreMap, coords: List<org.maplibre.geojson.Point>) {
     val style = map.style ?: return
-    val routeSource = style.getSourceAs<GeoJsonSource>(SRC_ROUTE) ?: return
-    val stopsSource = style.getSourceAs<GeoJsonSource>(SRC_STOPS) ?: return
-
-    if (plan == null || plan.points.size < 2) {
-        routeSource.setGeoJson(FeatureCollection.fromFeatures(listOf()))
-        stopsSource.setGeoJson(FeatureCollection.fromFeatures(listOf()))
-        return
-    }
-    val coords = plan.points.map { Point.fromLngLat(it.longitude, it.latitude) }
-    routeSource.setGeoJson(
+    style.getSourceAs<GeoJsonSource>(SRC_ROUTE)?.setGeoJson(
         FeatureCollection.fromFeatures(
             listOf(Feature.fromGeometry(LineString.fromLngLats(coords)))
         )
     )
+}
+
+private fun clearStops(map: MapLibreMap) {
+    map.style?.getSourceAs<GeoJsonSource>(SRC_STOPS)
+        ?.setGeoJson(FeatureCollection.fromFeatures(listOf()))
+}
+
+private fun drawRoute(map: MapLibreMap, plan: PlanResult?) {
+    val style = map.style ?: return
+    val stopsSource = style.getSourceAs<GeoJsonSource>(SRC_STOPS) ?: return
+
+    if (plan == null || plan.points.size < 2) {
+        setRouteLine(map, emptyList())
+        stopsSource.setGeoJson(FeatureCollection.fromFeatures(listOf()))
+        return
+    }
+    setRouteLine(map, plan.points.map { Point.fromLngLat(it.longitude, it.latitude) })
     stopsSource.setGeoJson(
         FeatureCollection.fromFeatures(
             plan.stops.map { Feature.fromGeometry(Point.fromLngLat(it.longitude, it.latitude)) }
@@ -1838,24 +2010,65 @@ private fun drawRoute(map: MapLibreMap, plan: PlanResult?) {
  * bottom sheet ([sheetTopPx]). The old fit budgeted both axes to 1900 px and
  * ignored the sheet, so parts of the route were always cut off.
  */
+/**
+ * The map view's vertical center in SCREEN coordinates — the camera target
+ * renders there. Not the screen center: the mapView sits below the status bar
+ * and above the bottom nav bar.
+ */
+private fun mapCenterYScreen(mapView: android.view.View): Double {
+    val loc = IntArray(2)
+    mapView.getLocationOnScreen(loc)
+    return loc[1] + mapView.height / 2.0
+}
+
 private fun fitRouteCamera(
     map: MapLibreMap,
     plan: PlanResult,
     context: android.content.Context,
     topUiPx: Int,
     sheetTopPx: Int,
+    mapCenterYPx: Double,
 ) {
-    val pts = plan.points
-    if (pts.size < 2) return
+    val target = computeFitCamera(
+        context, topUiPx, sheetTopPx, mapCenterYPx,
+        plan.points.map { it.latitude to it.longitude },
+    ) ?: return
+    // NO explicit duration: on MapLibre 11 here a camera update with a fixed
+    // short duration + a large zoom/pan delta freezes the render — the map
+    // keeps showing the last frame at the old camera while cameraPosition
+    // reports the new one. Without a duration MapLibre picks a flyTo-style
+    // timeline and renders it correctly (the pre-change fit worked this way).
+    map.animateCamera(CameraUpdateFactory.newCameraPosition(target))
+}
+
+/**
+ * Camera that fits the given (lat, lon) points into the visible band
+ * (between the top UI and the sheet top). Shared by the plan fit and the
+ * straight-line preview fit.
+ *
+ * [mapCenterYPx] is the MAP VIEW's vertical center in screen coordinates
+ * (mapView top + height/2) — the camera target renders there. It is NOT the
+ * screen center: the mapView starts below the status bar and ends above the
+ * bottom nav bar, so using `dm.heightPixels / 2` shifted the route ~150 px
+ * out of the visible band and hid the pins under the search bar / sheet.
+ */
+private fun computeFitCamera(
+    context: android.content.Context,
+    topUiPx: Int,
+    sheetTopPx: Int,
+    mapCenterYPx: Double,
+    pts: List<Pair<Double, Double>>,
+): CameraPosition? {
+    if (pts.size < 2) return null
     var minLat = Double.MAX_VALUE
     var maxLat = -Double.MAX_VALUE
     var minLon = Double.MAX_VALUE
     var maxLon = -Double.MAX_VALUE
-    for (p in pts) {
-        if (p.latitude < minLat) minLat = p.latitude
-        if (p.latitude > maxLat) maxLat = p.latitude
-        if (p.longitude < minLon) minLon = p.longitude
-        if (p.longitude > maxLon) maxLon = p.longitude
+    for ((lat, lon) in pts) {
+        if (lat < minLat) minLat = lat
+        if (lat > maxLat) maxLat = lat
+        if (lon < minLon) minLon = lon
+        if (lon > maxLon) maxLon = lon
     }
     val dm = context.resources.displayMetrics
     val d = dm.density
@@ -1878,24 +2091,15 @@ private fun fitRouteCamera(
     // lands at the band's center (the sheet + top UI are off-center on screen)
     val degPerPx = 360.0 / (512.0 * Math.pow(2.0, zoom))
     val bandCenterY = (topUiPx + sheetTopPx) / 2.0
-    val screenCenterY = dm.heightPixels / 2.0
+    val screenCenterY = mapCenterYPx
     // mercator compresses degrees-per-pixel by cos(φ): the pixel offset must be
     // converted with that factor or the route center lands off-center in the band
     val targetLat = centerLat + (bandCenterY - screenCenterY) * degPerPx * Math.cos(centerLat * Math.PI / 180.0)
     val targetLon = (minLon + maxLon) / 2.0
-    // NO explicit duration: on MapLibre 11 here a camera update with a fixed
-    // short duration + a large zoom/pan delta freezes the render — the map
-    // keeps showing the last frame at the old camera while cameraPosition
-    // reports the new one. Without a duration MapLibre picks a flyTo-style
-    // timeline and renders it correctly (the pre-change fit worked this way).
-    map.animateCamera(
-        CameraUpdateFactory.newCameraPosition(
-            CameraPosition.Builder()
-                .target(LatLng(targetLat, targetLon))
-                .zoom(zoom)
-                .build()
-        )
-    )
+    return CameraPosition.Builder()
+        .target(LatLng(targetLat, targetLon))
+        .zoom(zoom)
+        .build()
 }
 
 /**

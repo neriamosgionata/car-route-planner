@@ -39,6 +39,8 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         val plan: PlanResult? = null,
         val error: String? = null,
         val busy: Boolean = false,
+        /** live planning stage, shown on the Plan button while busy */
+        val progress: String = "",
     )
 
     private val _state = MutableStateFlow(UiState())
@@ -179,6 +181,9 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                         com.mg4.routeplanner.data.EnvStore.KEY_OCM_API_KEY
                     )),
                 )
+                planner.onProgress = { stage ->
+                    _state.value = _state.value.copy(progress = stage)
+                }
                 val result = withContext(Dispatchers.IO) {
                     planner.plan(
                         startLat, startLon, endLat, endLon, startSoc.toDouble(),
@@ -197,8 +202,8 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                 now.arrivalBufferSoc != requested.arrivalBufferSoc ||
                 now.chargerArrivalSoc != requested.chargerArrivalSoc
             if (stale) {
-                // inputs changed mid-plan: discard the result but release the spinner
-                _state.value = _state.value.copy(busy = false)
+                // inputs changed mid-plan: discard the result but release the loader
+                _state.value = _state.value.copy(busy = false, progress = "")
                 return@launch
             }
             RouteState.plan = result
@@ -206,11 +211,12 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
             RouteState.maxChargeSoc = requested.maxChargeSoc.toDouble()
             RouteState.arrivalBufferSoc = requested.arrivalBufferSoc.toDouble()
             RouteState.chargerArrivalSoc = requested.chargerArrivalSoc.toDouble()
-            _state.value = _state.value.copy(busy = false, plan = result)
+            _state.value = _state.value.copy(busy = false, plan = result, progress = "")
             } catch (e: Exception) {
                 _state.value = _state.value.copy(
                     busy = false,
                     error = e.message ?: e.javaClass.simpleName,
+                    progress = "",
                 )
             }
         }

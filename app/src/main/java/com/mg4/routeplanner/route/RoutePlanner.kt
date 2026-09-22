@@ -133,6 +133,13 @@ class RoutePlanner(
     private var currentChargerArrival = thresholdSoc
     private var currentMaxCharge = vehicle.maxChargeSoc
 
+    /** live planning-stage reporter — the UI shows the latest stage on the Plan button */
+    var onProgress: ((String) -> Unit)? = null
+
+    private fun report(stage: String) {
+        onProgress?.invoke(stage)
+    }
+
     private data class Candidate(
         val charger: OcmClient.Charger,
         /** sample index along the current leg where the car leaves the route */
@@ -208,6 +215,7 @@ class RoutePlanner(
 
         suspend fun planLeg(route: OsrmRouteLike, startSoc: Double, depth: Int): SimResult? {
             if (depth > 20 || ++attempts > 60) return null
+            report("Simulating battery drain…")
             val sim = simulate(route, startSoc)
             if (sim.lowSoc < minSocSeen) minSocSeen = sim.lowSoc
             val appended = appendSamples(
@@ -245,14 +253,17 @@ class RoutePlanner(
                     when (val out = commitStop(chosen, target, frame, sim, route, depth + 1)) {
                         is CommitOutcome.Solved -> return out.sim
                         is CommitOutcome.WinnerUnreachable -> {
+                            report("Charger unreachable on real terrain — trying another…")
                             failedChargers.add(chosen.charger.id)
                             break
                         }
                         is CommitOutcome.DeeperFailed -> {
                             val raised = nextTargetAbove(target)
                             if (raised != null) {
+                                report("No route ahead — charging longer at this stop…")
                                 target = raised
                             } else {
+                                report("No solution with that charger — trying another…")
                                 failedChargers.add(chosen.charger.id)
                                 break
                             }
@@ -267,8 +278,10 @@ class RoutePlanner(
          * radius around the threshold crossing if that found nothing.
          */
         private suspend fun chooseStop(sim: SimResult, route: OsrmRouteLike, failedChargers: Set<Long>): Candidate? {
+            report("Searching chargers near the route…")
             var candidates = collectChargers(sim, maxRadius = 20.0, failed = failedChargers)
             if (candidates.isEmpty()) {
+                report("Widening charger search to 40 km…")
                 candidates = collectChargers(sim, maxRadius = 40.0, focused = true, failed = failedChargers)
             }
             android.util.Log.d(
@@ -278,9 +291,15 @@ class RoutePlanner(
                     "lowSoc=${String.format(java.util.Locale.US, "%.2f", sim.lowSoc)}"
             )
             if (candidates.isEmpty()) return null
+            val total = candidates.size
+            val scored = java.util.concurrent.atomic.AtomicInteger(0)
             val evaluated = coroutineScope {
                 candidates.map { c ->
-                    async { evaluateCandidate(c, sim, endLat, endLon, route.distanceM) }
+                    async {
+                        val r = evaluateCandidate(c, sim, endLat, endLon, route.distanceM)
+                        report("Scoring chargers (${scored.incrementAndGet()}/$total)…")
+                        r
+                    }
                 }.awaitAll().filterNotNull()
             }
             android.util.Log.d(
@@ -316,6 +335,7 @@ class RoutePlanner(
 
             // real elevation for the winning detour only — checked BEFORE any
             // geometry is touched so a dead winner can be re-picked cleanly
+            report("Verifying detour on real terrain…")
             val realLegA = legProfile(chosen.legA)
             val simAReal = simulateProfile(realLegA, chosen.departureSoc)
             if (simAReal.arrivalSoc < 0.02) {
@@ -477,6 +497,7 @@ class RoutePlanner(
         currentMaxCharge = maxChargeSoc.coerceIn(0.5, 0.95)
         currentBuffer = arrivalBufferSoc.coerceIn(0.0, 0.30)
         currentChargerArrival = chargerArrivalSoc.coerceIn(0.0, 0.30)
+        report("Fetching route & weather…")
         var ahead: OsrmRouteLike? = null
         val weather = if (tempC != null) {
             WeatherSample(tempC, headwindKmh)
@@ -502,6 +523,7 @@ class RoutePlanner(
         flatProfileCache.clear()
         chargerCache.clear()
         osrmCache.clear()
+        report("Routing start → destination…")
         val firstLeg = ahead ?: toRouteLike(osrm.route(startLat, startLon, endLat, endLon))
 
         val session = PlannerSession(endLat, endLon)
