@@ -43,6 +43,9 @@ private const val STAGE1_REACH_MARGIN = 0.03
 /** stage-2 rejects a real charger arrival below this SoC fraction (2 %) */
 private const val REAL_ARRIVAL_FLOOR = 0.02
 
+/** definitive stage-2 rejection: the real legA arrives below [REAL_ARRIVAL_FLOOR] */
+private class CandidateUnreachable : Exception()
+
 data class RoutePoint(
     val latitude: Double,
     val longitude: Double,
@@ -195,14 +198,17 @@ class RoutePlanner(
     )
 
     /**
-     * Resumable per-leg stage-2 state (KTD3): the ranked pool, the batch cursor
-     * and every recorded real result (null = rejected: exception or real-data
-     * unreachable). Backtracking re-picks resume from it instead of restarting
-     * at rank zero.
+     * Resumable per-leg stage-2 state (KTD3): the ranked pool, the batch cursor,
+     * the total evaluation attempts (successes, rejections and transient errors
+     * all consume the budget) and every recorded definitive result (null =
+     * real-data unreachable). Transient errors are not recorded, so a
+     * backtracking re-pick may retry them. Re-picks resume from this state
+     * instead of restarting at rank zero.
      */
     private class LegSearchState {
         var ranked: List<Stage1Candidate>? = null
         var cursor = 0
+        var attempts = 0
         val evaluated = LinkedHashMap<Long, Candidate?>()
     }
 
@@ -365,14 +371,14 @@ class RoutePlanner(
                 if (probes.isEmpty()) return null
                 report("Ranking chargers…")
                 var stage1 = probes
-                    .mapNotNull { estimateCandidate(it, sim, endLat, endLon) }
+                    .mapNotNull { estimateCandidate(it, sim) }
                     .sortedWith(stage1Order)
                 if (stage1.isEmpty()) return null
                 // the table prefilter pays off only past a batch; small pools keep
                 // the direct shortlist route call shape
                 val table = matrix
                 if (stage1.size > STAGE2_BATCH_SIZE && table != null) {
-                    stage1 = refineWithTable(table, stage1, sim, endLat, endLon) ?: stage1
+                    stage1 = refineWithTable(table, stage1, sim) ?: stage1
                 }
                 search.ranked = stage1
                 stage1
@@ -385,17 +391,36 @@ class RoutePlanner(
                 best = betterCandidate(best, c)
             }
 
-            while (search.evaluated.size < STAGE2_MAX_EVALUATIONS && search.cursor < ranked.size) {
+            while (search.attempts < STAGE2_MAX_EVALUATIONS && search.cursor < ranked.size) {
                 currentCoroutineContext().ensureActive() // cancellation between batches
                 val batchEnd = minOf(search.cursor + STAGE2_BATCH_SIZE, ranked.size)
-                while (search.cursor < batchEnd && search.evaluated.size < STAGE2_MAX_EVALUATIONS) {
+                while (search.cursor < batchEnd && search.attempts < STAGE2_MAX_EVALUATIONS) {
                     val next = ranked[search.cursor++]
                     val id = next.probe.charger.id
                     if (id in failedChargers || search.evaluated.containsKey(id)) continue
-                    val cand = evaluateCandidate(next.probe, sim, endLat, endLon, route.distanceM)
-                    search.evaluated[id] = cand
-                    report("Scoring chargers (${search.evaluated.size}/${ranked.size})…")
-                    if (cand != null) best = betterCandidate(best, cand)
+                    // a definitive rejection is recorded (never re-evaluated for
+                    // this leg); a transient error is NOT, so a backtracking
+                    // re-pick may retry it within the remaining budget
+                    val cand = try {
+                        evaluateCandidate(next.probe, sim, endLat, endLon, route.distanceM)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: CandidateUnreachable) {
+                        search.evaluated[id] = null
+                        null
+                    } catch (e: Exception) {
+                        android.util.Log.d(
+                            "Planner",
+                            "cand error: ${next.probe.charger.name.take(24)} — ${e.message?.take(60)}",
+                        )
+                        null
+                    }
+                    search.attempts++
+                    if (cand != null) {
+                        search.evaluated[id] = cand
+                        best = betterCandidate(best, cand)
+                    }
+                    report("Scoring chargers (${search.attempts}/${ranked.size})…")
                 }
                 // stop when the best remaining stage-1 estimate can no longer
                 // beat the winner's own estimate within the SC3 margin (estimate
@@ -403,7 +428,7 @@ class RoutePlanner(
                 // remaining candidates are estimated-infeasible behind a feasible
                 // winner — feasible-first makes them dead weight)
                 if (best != null &&
-                    search.evaluated.size < STAGE2_MAX_EVALUATIONS &&
+                    search.attempts < STAGE2_MAX_EVALUATIONS &&
                     search.cursor < ranked.size &&
                     stage2CanStop(ranked, search.cursor, best)
                 ) break
@@ -412,7 +437,7 @@ class RoutePlanner(
             currentCoroutineContext().ensureActive()
             android.util.Log.d(
                 "Planner",
-                "chooseStop: ${ranked.size} ranked → ${search.evaluated.size} evaluated, " +
+                "chooseStop: ${ranked.size} ranked → ${search.attempts} attempts, " +
                     "excluded=${failedChargers.size}, best=${best?.charger?.name?.take(24)}"
             )
             return best
@@ -444,8 +469,6 @@ class RoutePlanner(
         private fun estimateCandidate(
             probe: ChargerProbe,
             sim: SimResult,
-            endLat: Double,
-            endLon: Double,
         ): Stage1Candidate? {
             val dep = sim.profile.samples[probe.departureIndex]
             val charger = probe.charger
@@ -453,7 +476,6 @@ class RoutePlanner(
                 probe, sim,
                 estimateLeg(dep.lat, dep.lon, charger.latitude, charger.longitude),
                 estimateLeg(charger.latitude, charger.longitude, endLat, endLon),
-                endLat, endLon,
                 // reachability gate on the raw straight line: the ×1.3 road
                 // factor overestimates the leg and must not reject candidates
                 reachLegA = estimateLeg(dep.lat, dep.lon, charger.latitude, charger.longitude, roadFactor = 1.0),
@@ -471,8 +493,6 @@ class RoutePlanner(
             sim: SimResult,
             legA: OsrmRouteLike,
             legB: OsrmRouteLike,
-            endLat: Double,
-            endLon: Double,
             reachLegA: OsrmRouteLike? = null,
         ): Stage1Candidate? {
             val charger = probe.charger
@@ -520,8 +540,6 @@ class RoutePlanner(
             fetcher: MatrixFetcher,
             ranked: List<Stage1Candidate>,
             sim: SimResult,
-            endLat: Double,
-            endLon: Double,
         ): List<Stage1Candidate>? {
             var seeds: List<Stage1Candidate> = emptyList()
             var probeIndices: List<Int> = emptyList()
@@ -556,7 +574,7 @@ class RoutePlanner(
                 val legA = matrixLeg(table, row, i) ?: return@mapIndexedNotNull seed
                 val legB = matrixLeg(table, probeIndices.size + i, seeds.size) ?: return@mapIndexedNotNull seed
                 // null = the real distances make it clearly unreachable: drop it
-                buildEstimate(seed.probe, sim, legA, legB, endLat, endLon)
+                buildEstimate(seed.probe, sim, legA, legB)
             }
             if (refined.isEmpty()) return null
             return refined.sortedWith(stage1Order) + ranked.drop(seeds.size)
@@ -898,60 +916,52 @@ class RoutePlanner(
         endLat: Double,
         endLon: Double,
         aheadLegDistM: Double,
-    ): Candidate? {
-        return try {
-            val dep = sim.profile.samples[probe.departureIndex]
-            val legA = cachedRoute(dep.lat, dep.lon, probe.charger.latitude, probe.charger.longitude)
-            val simA = simulateProfile(flatProfile(legA), probe.departureSoc, usableKwh, thresholdSoc)
-            if (simA.arrivalSoc < REAL_ARRIVAL_FLOOR) {
-                android.util.Log.d(
-                    "Planner",
-                    "cand rejected: ${probe.charger.name.take(24)} depSoc=${"%.1f".format(probe.departureSoc * 100)}% " +
-                        "arr=${"%.1f".format(simA.arrivalSoc * 100)}% (unreachable)"
-                )
-                return null // can't reach this charger
-            }
-
-            val legB = estimateLeg(probe.charger.latitude, probe.charger.longitude, endLat, endLon)
-            val flatSpeed = simA.profile.avgSpeedKmh
-            val windB = windFor(probe.charger.latitude, probe.charger.longitude, endLat, endLon)
-            val kwhPerKm = model.energyKwh(
-                1.0, flatSpeed, 0.0, 0.0,
-                weatherCurrent.tempC, windB.headwindKmh, windB.crosswindKmh,
+    ): Candidate {
+        val dep = sim.profile.samples[probe.departureIndex]
+        val legA = cachedRoute(dep.lat, dep.lon, probe.charger.latitude, probe.charger.longitude)
+        val simA = simulateProfile(flatProfile(legA), probe.departureSoc, usableKwh, thresholdSoc)
+        if (simA.arrivalSoc < REAL_ARRIVAL_FLOOR) {
+            android.util.Log.d(
+                "Planner",
+                "cand rejected: ${probe.charger.name.take(24)} depSoc=${"%.1f".format(probe.departureSoc * 100)}% " +
+                    "arr=${"%.1f".format(simA.arrivalSoc * 100)}% (unreachable)"
             )
-            val socDropB = (legB.distanceM / 1000.0) * kwhPerKm / usableKwh
-            // detour measured against the route REMAINING from the departure point
-            val remainingOrigM = aheadLegDistM - sim.profile.cumKmAt[probe.departureIndex] * 1000.0
-
-            // EXACT target: charge only enough to arrive at the destination
-            // with exactly the user's arrival buffer (no coarse ladder, no
-            // overshoot). Never below the arrival (no "discharge to charge").
-            // Infeasible (even max charge can't reach it): charge the MINIMUM
-            // and let backtracking (+10%) converge to just-enough — charging
-            // to max here would over-charge whenever downstream adds a stop.
-            // Ranking sees the station's deliverable power and the per-stop setup.
-            val plan = finalizeTarget(simA.arrivalSoc, socDropB, probe.charger.powerKw)
-            val arrivalSec = legA.durationSec + plan.chargeMinutes * 60 + legB.durationSec
-            val detourKm = (legA.distanceM + legB.distanceM) / 1000.0 - remainingOrigM / 1000.0
-            Candidate(
-                charger = probe.charger,
-                departureIndex = probe.departureIndex,
-                departureSoc = probe.departureSoc,
-                legA = legA,
-                legB = legB,
-                chargeTarget = plan.target,
-                chargeMinutes = plan.chargeMinutes,
-                arrivalTimeSec = arrivalSec,
-                detourKm = max(0.0, detourKm),
-                isFeasible = plan.isFeasible,
-            )
-        } catch (e: CancellationException) {
-            throw e // cancellation must not be swallowed by the candidate guard
-        } catch (e: Exception) {
-            // one degenerate candidate (empty route, network blip) must not abort the plan
-            android.util.Log.d("Planner", "cand failed: ${probe.charger.name.take(24)} — ${e.message?.take(60)}")
-            null
+            throw CandidateUnreachable() // definitive: real legA cannot reach this charger
         }
+
+        val legB = estimateLeg(probe.charger.latitude, probe.charger.longitude, endLat, endLon)
+        val flatSpeed = simA.profile.avgSpeedKmh
+        val windB = windFor(probe.charger.latitude, probe.charger.longitude, endLat, endLon)
+        val kwhPerKm = model.energyKwh(
+            1.0, flatSpeed, 0.0, 0.0,
+            weatherCurrent.tempC, windB.headwindKmh, windB.crosswindKmh,
+        )
+        val socDropB = (legB.distanceM / 1000.0) * kwhPerKm / usableKwh
+        // detour measured against the route REMAINING from the departure point
+        val remainingOrigM = aheadLegDistM - sim.profile.cumKmAt[probe.departureIndex] * 1000.0
+
+        // EXACT target: charge only enough to arrive at the destination
+        // with exactly the user's arrival buffer (no coarse ladder, no
+        // overshoot). Never below the arrival (no "discharge to charge").
+        // Infeasible (even max charge can't reach it): charge the MINIMUM
+        // and let backtracking (+10%) converge to just-enough — charging
+        // to max here would over-charge whenever downstream adds a stop.
+        // Ranking sees the station's deliverable power and the per-stop setup.
+        val plan = finalizeTarget(simA.arrivalSoc, socDropB, probe.charger.powerKw)
+        val arrivalSec = legA.durationSec + plan.chargeMinutes * 60 + legB.durationSec
+        val detourKm = (legA.distanceM + legB.distanceM) / 1000.0 - remainingOrigM / 1000.0
+        return Candidate(
+            charger = probe.charger,
+            departureIndex = probe.departureIndex,
+            departureSoc = probe.departureSoc,
+            legA = legA,
+            legB = legB,
+            chargeTarget = plan.target,
+            chargeMinutes = plan.chargeMinutes,
+            arrivalTimeSec = arrivalSec,
+            detourKm = max(0.0, detourKm),
+            isFeasible = plan.isFeasible,
+        )
     }
 
     /**

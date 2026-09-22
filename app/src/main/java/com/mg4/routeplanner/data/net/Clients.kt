@@ -17,6 +17,8 @@ class OsrmClient(
     ),
     private val limiter: RateLimiter = RateLimiter.shared,
 ) : RouteFetcher, MatrixFetcher {
+    /** the limiter this client actually paces through (test-visible wiring pin) */
+    internal val rateLimiter: RateLimiter get() = limiter
     private val base = baseUrl.trimEnd('/')
 
     override suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute {

@@ -140,8 +140,11 @@ class FakeRouteFetcher(
  * and the probe/seed/destination coordinate shape.
  */
 class FakeMatrixFetcher(
-    private val roadFactor: Double = 1.3,
-    private val speedKmh: Double = 95.0,
+    // deliberately DIFFERENT from RoutePlanner.estimateLeg (1.3 / 95 km/h) so a
+    // table refinement is never a numerical no-op: tests can prove the matrix
+    // response actually drives the stage-2 order
+    private val roadFactor: Double = 1.15,
+    private val speedKmh: Double = 75.0,
 ) : MatrixFetcher {
     data class TableCall(
         val sources: List<Pair<Double, Double>>,

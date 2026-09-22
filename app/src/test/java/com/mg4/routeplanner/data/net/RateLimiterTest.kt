@@ -79,7 +79,14 @@ class RateLimiterTest {
     }
 
     @Test
-    fun `shared instance is process-wide`() = runTest {
-        assertTrue(RateLimiter.shared === RateLimiter.shared)
+    fun `default osrm client paces through the process-wide shared limiter`() = runTest {
+        val client = com.mg4.routeplanner.data.net.OsrmClient(
+            net = com.mg4.routeplanner.data.net.NetClient(),
+            baseUrl = "https://example.invalid",
+        )
+        assertTrue(
+            "a default OsrmClient must use RateLimiter.shared",
+            client.rateLimiter === RateLimiter.shared,
+        )
     }
 }

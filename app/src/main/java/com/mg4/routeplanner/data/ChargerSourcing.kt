@@ -42,10 +42,7 @@ internal fun boundingBox(lat: Double, lon: Double, radiusKm: Double): ChargerQue
 }
 
 /** true when the connector text names a fast connector (CCS / CHAdeMO) */
-internal fun isFastConnector(connector: String): Boolean {
-    val t = connector.lowercase()
-    return t.contains("ccs") || t.contains("chademo")
-}
+internal fun isFastConnector(connector: String): Boolean = OcmClient.isFastConnector(connector)
 
 /**
  * R2 qualification over stored/cached rows: minimum power, fast-connector text
@@ -133,7 +130,9 @@ class CachedChargerFinder(
         if (rows.isNotEmpty()) sawUnqualifiedRows = true
 
         if (remoteCalls >= budget) {
-            if (rows.isEmpty()) sawEmptyArea = true
+            // budget spent: OCM was never consulted for this area, so do NOT
+            // claim the area was empty — the generic reachability message is
+            // more accurate than a false "OCM returned no chargers"
             return OcmClient.NearbyResult(emptyList(), 0)
         }
         remoteCalls++
@@ -175,7 +174,7 @@ internal class RoomChargerLookup : LocalChargerLookup {
         return ChargerStore.chargerDao
             .inBoundsPowerOrdered(
                 box.lat0, box.lat1, box.lon0, box.lon1,
-                minPowerKw, ChargerStore.retainedQueryLimit(limit),
+                minPowerKw, fastOnly, ChargerStore.retainedQueryLimit(limit),
             )
             .map { it.toCharger() }
     }

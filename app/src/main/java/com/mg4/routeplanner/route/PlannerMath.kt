@@ -168,29 +168,42 @@ internal fun segmentSpeeds(
     }
 
     val out = DoubleArray(n)
-    var posKm = 0.0
-    var stepIdx = 0
+    // The step spans are ROAD distances while the samples carry great-circle
+    // gaps; rescale the cumulative sample distance to the route's road distance
+    // so the cursor advances in the same space as the spans (a sinuous route
+    // otherwise lags behind its real position and mis-assigns later speeds).
+    val gcKm = DoubleArray(n)
     for (i in 1 until n) {
-        val intervalKm = GeoTools.distanceKm(
+        gcKm[i] = gcKm[i - 1] + GeoTools.distanceKm(
             samples[i - 1].first, samples[i - 1].second,
             samples[i].first, samples[i].second,
         )
+    }
+    val gcTotal = gcKm[n - 1]
+    val scale = if (gcTotal > 0.0) routeDistanceKm / gcTotal else 1.0
+    var stepIdx = 0
+    for (i in 1 until n) {
+        val intervalKm = gcKm[i] - gcKm[i - 1]
         if (intervalKm <= 0.0) {
             out[i] = fallbackSpeedKmh
             continue
         }
         // walk the step spans this interval covers, accumulating hours
-        var remainingKm = intervalKm
+        var posKm = gcKm[i - 1] * scale
+        val intervalEndKm = gcKm[i] * scale
+        val intervalRoadKm = intervalEndKm - posKm
         var hours = 0.0
-        while (remainingKm > 1e-12) {
+        while (posKm < intervalEndKm - 1e-12) {
             while (stepIdx < steps.size - 1 && posKm >= stepEndKm[stepIdx] - 1e-9) stepIdx++
             val stepRemainingKm = (stepEndKm[stepIdx] - posKm).coerceAtLeast(0.0)
-            val chunkKm = if (stepRemainingKm > 1e-9) minOf(remainingKm, stepRemainingKm) else remainingKm
+            val chunkKm = if (stepRemainingKm > 1e-9) minOf(intervalEndKm - posKm, stepRemainingKm)
+            else intervalEndKm - posKm
             hours += chunkKm / stepSpeedKmh[stepIdx]
             posKm += chunkKm
-            remainingKm -= chunkKm
         }
-        out[i] = maxOf(floorKmh, intervalKm / hours)
+        // road-distance / time keeps the interval speed exact when the scaled
+        // span crosses a step boundary by a rounding-scale amount
+        out[i] = maxOf(floorKmh, intervalRoadKm / hours)
     }
     out[0] = out[1]
     return out

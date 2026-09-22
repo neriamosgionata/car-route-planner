@@ -192,20 +192,23 @@ interface ChargerDao {
     suspend fun inBounds(lat0: Double, lat1: Double, lon0: Double, lon1: Double): List<ChargerEntity>
 
     /**
-     * Planner-facing bounded lookup: power-filtered, operational-first and
-     * power-ordered, capped by the retained-candidate limit. No index is added
-     * on purpose (a Room version bump would destructively wipe the cache).
+     * Planner-facing bounded lookup: power-filtered, optional fast-connector
+     * filter (so the LIMIT cannot truncate a qualifying fast row behind AC
+     * rows), operational-first and power-ordered, capped by the retained-
+     * candidate limit. No index is added on purpose (a Room version bump would
+     * destructively wipe the cache).
      */
     @Query(
         """SELECT * FROM chargers
            WHERE latitude BETWEEN :lat0 AND :lat1 AND longitude BETWEEN :lon0 AND :lon1
              AND powerKw >= :minPowerKw
+             AND (:fastOnly = 0 OR connector LIKE '%ccs%' OR connector LIKE '%chademo%')
            ORDER BY isOperational DESC, powerKw DESC
            LIMIT :limit"""
     )
     suspend fun inBoundsPowerOrdered(
         lat0: Double, lat1: Double, lon0: Double, lon1: Double,
-        minPowerKw: Double, limit: Int,
+        minPowerKw: Double, fastOnly: Boolean, limit: Int,
     ): List<ChargerEntity>
 
     /**

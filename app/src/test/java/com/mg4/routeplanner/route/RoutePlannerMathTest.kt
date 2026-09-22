@@ -121,6 +121,23 @@ class RoutePlannerMathTest {
     }
 
     @Test
+    fun `segment speeds map sinuous routes in road-distance space`() {
+        // two legs at a right angle: ~31.7 km great-circle, 60 km of road
+        val samples = listOf(47.0 to 8.0, 47.0 to 8.2, 47.15 to 8.2)
+        val steps = listOf(
+            StepSpan(30.0, 30.0 / 100.0 * 3600.0), // fast half
+            StepSpan(30.0, 30.0 / 20.0 * 3600.0),  // slow half
+        )
+        val speeds = segmentSpeeds(samples, steps, routeDistanceKm = 60.0, fallbackSpeedKmh = 90.0)
+
+        // the first interval ends before the 30 km boundary in road space
+        assertEquals(100.0, speeds[1], 1e-6)
+        // the second is mostly the slow half; a crow-flight cursor would score
+        // it ~69 km/h and understate the energy
+        assertTrue("speeds=${speeds.toList()}", speeds[2] < 30.0)
+    }
+
+    @Test
     fun `segment speeds fall back to the route average without matching steps`() {
         val samples = listOf(atKm(0.0), atKm(10.0), atKm(20.0))
         val fallback = 61.0

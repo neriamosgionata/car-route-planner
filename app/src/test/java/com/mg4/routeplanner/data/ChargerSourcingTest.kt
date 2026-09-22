@@ -165,6 +165,18 @@ class ChargerSourcingTest {
     }
 
     @Test
+    fun `empty cache and empty remote report CACHE_EMPTY`() = runTest {
+        val local = FakeLocalChargerLookup(emptyList())
+        val remote = FakeChargerFinder(emptyList())
+        val source = finder(local, remote)
+
+        val result = source.nearby(47.0, 8.0, radiusKm = 10.0, minPowerKw = 50.0, limit = 100, fastOnly = true)
+
+        assertTrue(result.chargers.isEmpty())
+        assertEquals(ChargerSourcingOutcome.CACHE_EMPTY, source.sourcingOutcome)
+    }
+
+    @Test
     fun `rows that fail qualification are reported as no candidates`() = runTest {
         val local = FakeLocalChargerLookup(listOf(testCharger(id = 1, powerKw = 22.0, connector = "CCS")))
         val remote = FakeChargerFinder(emptyList())

@@ -25,6 +25,18 @@ class OcmClient(
         val connector: String,
     )
 
+    companion object {
+        /**
+         * True when the connector title names a fast connector (CCS / CHAdeMO).
+         * Shared by the live lookup and the cached-planner qualification so the
+         * two paths cannot drift on what counts as fast.
+         */
+        fun isFastConnector(connector: String): Boolean {
+            val t = connector.lowercase()
+            return t.contains("ccs") || t.contains("chademo")
+        }
+    }
+
     /**
      * Fetch result: the filtered [chargers] plus the RAW API result count.
      * The raw count is the truncation signal (== limit means the 500-nearest
@@ -63,9 +75,7 @@ class OcmClient(
                 .mapNotNull { c ->
                     val title = c.ConnectionType?.Title?.lowercase() ?: return@mapNotNull null
                     val power = c.PowerKW ?: return@mapNotNull null
-                    val isCcs = title.contains("ccs")
-                    val isChademo = title.contains("chademo")
-                    if (fastOnly && !isCcs && !isChademo) return@mapNotNull null
+                    if (fastOnly && !isFastConnector(title)) return@mapNotNull null
                     if (power < minPowerKw) return@mapNotNull null
                     Triple(
                         c.StatusType?.IsOperational ?: false,

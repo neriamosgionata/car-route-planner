@@ -374,6 +374,35 @@ class RoutePlannerTest {
     }
 
     @Test
+    fun `the table response drives the committed choice, not the stage-1 estimate`() = runTest {
+        val near = testCharger(id = 1, name = "Near", latitude = 48.8, longitude = 8.0, powerKw = 50.0)
+        val detour = testCharger(id = 2, name = "Detour", latitude = 48.8, longitude = 8.3, powerKw = 350.0)
+        // two clearly inferior on-route decoys push the pool past the stage-2
+        // batch size so the table path runs at all
+        val decoys = listOf(
+            testCharger(id = 3, name = "D1", latitude = 47.2, longitude = 8.0, powerKw = 50.0),
+            testCharger(id = 4, name = "D2", latitude = 47.4, longitude = 8.0, powerKw = 50.0),
+        )
+        val pool = listOf(near, detour) + decoys
+        // stage 1 (uniform 1.3x / 95 km/h) prefers the fast detour
+        val (straightPlanner, _) = planner(chargers = pool, matrix = null)
+        val straight = straightPlanner.planSimple(47.0, 51.047)
+        // the table makes Near's approach 100x slower: if the response is
+        // ignored (or the ranking reversed), the planner still commits Near
+        val matrix = FakeMatrixFetcher().apply {
+            override = { _, _, toLat, toLon ->
+                if (abs(toLat - 48.8) < 0.01 && abs(toLon - 8.0) < 0.01) 1.0 to 100_000.0 else null
+            }
+        }
+        val (refinedPlanner, _) = planner(chargers = pool, matrix = matrix)
+        val refined = refinedPlanner.planSimple(47.0, 51.047)
+
+        assertEquals(1, matrix.calls.size)
+        assertEquals("straight stops=${straight.stops}", "Near", straight.stops.single().name)
+        assertEquals("refined stops=${refined.stops}", "Detour", refined.stops.single().name)
+    }
+
+    @Test
     fun `a table failure keeps the stage-1 ranking and still plans`() = runTest {
         val chargers = (1..6).map { i ->
             testCharger(
@@ -541,6 +570,20 @@ class RoutePlannerTest {
         assertTrue("message=$message", message.contains("Open Charge Map"))
         assertTrue("message=$message", !message.contains("No reachable fast charger"))
         assertTrue("remote must have been tried", remote.calls > 0)
+    }
+
+    @Test
+    fun `empty cache and empty OCM fail with the cache-empty message`() = runTest {
+        val local = FakeLocalChargerLookup(emptyList())
+        val remote = FakeChargerFinder(emptyList())
+        val finder = com.mg4.routeplanner.data.CachedChargerFinder(local = local, remote = remote)
+        val (p, _) = planner(finder = finder)
+
+        val error = runCatching { p.planSimple(47.0, 51.047) }.exceptionOrNull()
+        assertTrue("expected IllegalStateException, got $error", error is IllegalStateException)
+        val message = error?.message ?: ""
+        assertTrue("message=$message", message.contains("returned no chargers either"))
+        assertTrue("message=$message", !message.contains("No reachable fast charger"))
     }
 
     @Test
