@@ -40,6 +40,15 @@ data class OsrmManeuver(
     val location: List<Double> = emptyList(),
 )
 
+/** OSRM `table` response; rows = sources, columns = destinations, null = unreachable. */
+@Serializable
+data class OsrmTableResponse(
+    val code: String,
+    val message: String? = null,
+    val durations: List<List<Double?>> = emptyList(),
+    val distances: List<List<Double?>> = emptyList(),
+)
+
 @Serializable
 data class ElevationResponse(
     val elevation: List<Double> = emptyList(),

@@ -1,26 +1,69 @@
 package com.mg4.routeplanner.data.net
 
+import com.mg4.routeplanner.route.MatrixFetcher
+import com.mg4.routeplanner.route.OsrmMatrix
+import com.mg4.routeplanner.route.RouteFetcher
+import java.util.Locale
+
 /**
- * OSRM routing (public demo server by default, ~250 req/min free).
+ * OSRM routing (public demo server by default; FOSSGIS policy: 1 req/s).
  * Base URL is configurable via env var OSRM_BASE_URL (self-hosted engines).
+ * Every request acquires the shared [RateLimiter] (demo policy: 1 req/s).
  */
 class OsrmClient(
     private val net: NetClient,
     baseUrl: String = com.mg4.routeplanner.data.EnvStore.get(
         com.mg4.routeplanner.data.EnvStore.KEY_OSRM_BASE_URL
     ),
-) : com.mg4.routeplanner.route.RouteFetcher {
+    private val limiter: RateLimiter = RateLimiter.shared,
+) : RouteFetcher, MatrixFetcher {
     private val base = baseUrl.trimEnd('/')
 
     override suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute {
         val url = "$base/route/v1/car/" +
             "$startLon,$startLat;$endLon,$endLat" +
             "?overview=full&geometries=polyline6&steps=true&annotations=false"
+        limiter.acquire()
         val resp = net.getJson(url, OsrmResponse.serializer())
         if (resp.code != "Ok" || resp.routes.isEmpty()) {
             throw IllegalStateException("OSRM error: ${resp.code} ${resp.message.orEmpty()}")
         }
         return resp.routes.first()
+    }
+
+    /**
+     * One matrix call over `sources + destinations`; rows are sources, columns
+     * are destinations. The coordinate cap is enforced before any network call.
+     */
+    override suspend fun table(
+        sources: List<Pair<Double, Double>>,
+        destinations: List<Pair<Double, Double>>,
+    ): OsrmMatrix {
+        require(sources.isNotEmpty() && destinations.isNotEmpty()) {
+            "OSRM table needs at least one source and one destination"
+        }
+        require(sources.size + destinations.size <= MatrixFetcher.MAX_COORDINATES) {
+            "OSRM table supports at most ${MatrixFetcher.MAX_COORDINATES} coordinates, " +
+                "got ${sources.size + destinations.size}"
+        }
+        val coords = (sources + destinations).joinToString(";") { (lat, lon) ->
+            String.format(Locale.US, "%.6f,%.6f", lon, lat)
+        }
+        val sourceIds = sources.indices.joinToString(";")
+        val destinationIds = destinations.indices.joinToString(";") { (it + sources.size).toString() }
+        val url = "$base/table/v1/car/$coords?annotations=distance,duration" +
+            "&sources=$sourceIds&destinations=$destinationIds"
+        limiter.acquire()
+        val resp = net.getJson(url, OsrmTableResponse.serializer())
+        if (resp.code != "Ok") {
+            throw IllegalStateException("OSRM table error: ${resp.code} ${resp.message.orEmpty()}")
+        }
+        if (resp.durations.size != sources.size) {
+            throw IllegalStateException(
+                "OSRM table shape mismatch: ${resp.durations.size} row(s) for ${sources.size} source(s)",
+            )
+        }
+        return OsrmMatrix(durationsSec = resp.durations, distancesM = resp.distances)
     }
 }
 

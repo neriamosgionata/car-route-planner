@@ -14,6 +14,32 @@ interface RouteFetcher {
     suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute
 }
 
+/**
+ * OSRM `table` result (KTD2): rows = sources, columns = destinations; a null
+ * cell means the pair is unreachable. Durations are seconds, distances meters.
+ */
+data class OsrmMatrix(
+    val durationsSec: List<List<Double?>>,
+    val distancesM: List<List<Double?>>,
+)
+
+/**
+ * Read-side OSRM matrix collaborator, implemented by the concrete OSRM client
+ * and faked in tests. One call returns real distances/durations for every
+ * source→destination pair, replacing per-candidate route calls for ranking.
+ */
+interface MatrixFetcher {
+    suspend fun table(
+        sources: List<Pair<Double, Double>>,
+        destinations: List<Pair<Double, Double>>,
+    ): OsrmMatrix
+
+    companion object {
+        /** OSRM rejects table requests over 100 coordinates (101 → TooBig). */
+        const val MAX_COORDINATES = 100
+    }
+}
+
 interface ElevationFetcher {
     suspend fun elevations(points: List<Pair<Double, Double>>): List<Double>
 }
