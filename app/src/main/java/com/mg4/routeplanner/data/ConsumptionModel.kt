@@ -19,6 +19,12 @@ class ConsumptionModel(
         /** cold-pack DC derate: this factor at 0 °C, rising per °C to 1.0 at 10 °C */
         const val CHARGE_DERATE_MIN = 0.55
         const val CHARGE_DERATE_PER_C = 0.045
+
+        /**
+         * Conservative derate on a station's nameplate rating: delivered power
+         * sits below the rating (cable, shared stalls, station degradation).
+         */
+        const val STATION_DELIVERY_FACTOR = 0.9
     }
 
     /**
@@ -129,17 +135,42 @@ class ConsumptionModel(
         return raw * typicalFactor * combinedBias
     }
 
-    /** DC charge time in minutes between two SoC fractions (0..1). */
-    fun chargeTimeMinutes(socFrom: Double, socTo: Double): Double {
+    /**
+     * DC charge time in minutes between two SoC fractions (0..1).
+     *
+     * @param stationPowerKw the station's nameplate rating, or null when the
+     *   caller genuinely has no station data. When given, the delivered power
+     *   is the minimum of the vehicle curve and the station's rating reduced
+     *   by [STATION_DELIVERY_FACTOR], so a 50 kW stop is modeled slower than
+     *   the car's own curve. Null (or a non-positive rating) keeps the legacy
+     *   vehicle-curve-only result.
+     */
+    fun chargeTimeMinutes(socFrom: Double, socTo: Double, stationPowerKw: Double? = null): Double {
         var soc = socFrom
         var minutes = 0.0
         while (soc < socTo) {
             val next = min(soc + 0.01, socTo)
             val mid = (soc + next) / 2
-            minutes += (next - soc) * vehicle.batteryUsableKwh / chargePowerKw(mid) * 60.0
+            minutes += (next - soc) * vehicle.batteryUsableKwh /
+                effectiveChargePowerKw(mid, stationPowerKw) * 60.0
             soc = next
         }
         return minutes
+    }
+
+    /** min(vehicle curve, derated station rating); cold-pack derate on both sides */
+    private fun effectiveChargePowerKw(soc: Double, stationPowerKw: Double?): Double {
+        val vehiclePower = chargePowerKw(soc)
+        if (stationPowerKw == null || stationPowerKw <= 0.0) return vehiclePower
+        val stationPower = stationPowerKw * STATION_DELIVERY_FACTOR * chargeTempFactor()
+        return min(vehiclePower, stationPower)
+    }
+
+    /** cold-pack DC charge derate factor (1.0 when no pack temperature is known) */
+    private fun chargeTempFactor(): Double {
+        val packC = batteryTempOverrideC ?: return 1.0
+        return (CHARGE_DERATE_MIN + CHARGE_DERATE_PER_C * packC)
+            .coerceIn(CHARGE_DERATE_MIN, 1.0)
     }
 
     /**
@@ -148,13 +179,7 @@ class ConsumptionModel(
      * roughly 0.55x at 0 °C rising to full power at 10 °C (approximate, to be
      * refined against real MG4 charging logs).
      */
-    fun chargePowerKw(soc: Double): Double {
-        val base = baseChargePowerKw(soc)
-        val packC = batteryTempOverrideC ?: return base
-        val tempFactor = (CHARGE_DERATE_MIN + CHARGE_DERATE_PER_C * packC)
-            .coerceIn(CHARGE_DERATE_MIN, 1.0)
-        return base * tempFactor
-    }
+    fun chargePowerKw(soc: Double): Double = baseChargePowerKw(soc) * chargeTempFactor()
 
     private fun baseChargePowerKw(soc: Double): Double {
         val curve = vehicle.chargeCurve

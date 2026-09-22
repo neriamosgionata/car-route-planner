@@ -103,6 +103,59 @@ class ConsumptionModelTest {
     }
 
     @Test
+    fun `station power caps the charge window and slower stations take longer`() {
+        val m = model()
+        val slow = m.chargeTimeMinutes(0.2, 0.8, 50.0)
+        val fast = m.chargeTimeMinutes(0.2, 0.8, 150.0)
+        assertTrue("slow=$slow fast=$fast", slow > fast)
+        // 50 kW x the delivery derate stays below the curve over 0.2..0.8,
+        // so the whole window is station-limited: energy / effective power
+        val expected = 0.6 * vehicle.batteryUsableKwh /
+            (50.0 * ConsumptionModel.STATION_DELIVERY_FACTOR) * 60.0
+        assertEquals(expected, slow, 1e-9)
+    }
+
+    @Test
+    fun `station above the vehicle peak matches the vehicle-curve-only time`() {
+        val m = model()
+        val abovePeak = 2.0 * vehicle.maxDcPowerKw
+        assertEquals(
+            m.chargeTimeMinutes(0.2, 0.8),
+            m.chargeTimeMinutes(0.2, 0.8, abovePeak),
+            1e-12,
+        )
+    }
+
+    @Test
+    fun `station delivery derate applies to the station side`() {
+        val m = model()
+        // 100 kW station -> 90 kW effective, below the curve over 0.4..0.6
+        val expected = 0.2 * vehicle.batteryUsableKwh /
+            (100.0 * ConsumptionModel.STATION_DELIVERY_FACTOR) * 60.0
+        assertEquals(expected, m.chargeTimeMinutes(0.4, 0.6, 100.0), 1e-9)
+    }
+
+    @Test
+    fun `cold pack derates the station side too`() {
+        val warm = model().apply { batteryTempOverrideC = 20.0 }
+        val cold = model().apply { batteryTempOverrideC = 0.0 }
+        assertEquals(
+            warm.chargeTimeMinutes(0.4, 0.6, 100.0) / ConsumptionModel.CHARGE_DERATE_MIN,
+            cold.chargeTimeMinutes(0.4, 0.6, 100.0),
+            1e-9,
+        )
+    }
+
+    @Test
+    fun `null or non-positive station power keeps the vehicle-curve-only result`() {
+        val m = model()
+        val legacy = m.chargeTimeMinutes(0.2, 0.8)
+        assertEquals(legacy, m.chargeTimeMinutes(0.2, 0.8, null), 1e-12)
+        assertEquals(legacy, m.chargeTimeMinutes(0.2, 0.8, 0.0), 1e-12)
+        assertEquals(legacy, m.chargeTimeMinutes(0.2, 0.8, -50.0), 1e-12)
+    }
+
+    @Test
     fun `pack temperature override equal to a cold ambient changes nothing`() {
         val ambient = model().energyKwh(100.0, 90.0, 0.0, 0.0, 0.0, 0.0)
         val override = model().apply { batteryTempOverrideC = 0.0 }

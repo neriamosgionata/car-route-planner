@@ -41,6 +41,8 @@ data class VehicleProfile(
     val chargeThresholdSoc: Double,
     /** max SoC fraction targeted at fast chargers */
     val maxChargeSoc: Double,
+    /** fixed per-stop charging setup time (plug in, session start, unplug), minutes */
+    val chargingSetupMinutes: Double = 3.0,
 ) {
     val displayName: String get() = "$brand $model $trim".trim()
 }

@@ -360,7 +360,8 @@ class RoutePlanner(
                 arrivalSoc = simAReal.arrivalSoc,
                 targetSoc = continueSoc,
                 chargeKwh = (continueSoc - simAReal.arrivalSoc) * usableKwh,
-                chargeMinutes = model.chargeTimeMinutes(simAReal.arrivalSoc, continueSoc),
+                chargeMinutes = model.chargeTimeMinutes(simAReal.arrivalSoc, continueSoc, chosen.charger.powerKw) +
+                    vehicle.chargingSetupMinutes,
                 distanceFromStartKm = stopKm,
                 detourKm = max(0.0, detourKm),
                 arrivalMinutes = state.driveSec / 60.0,
@@ -618,7 +619,9 @@ class RoutePlanner(
             val minCharge = simA.arrivalSoc + 0.005
             val target = if (feasible) maxOf(exactTarget, minCharge)
             else minOf(minCharge, currentMaxCharge)
-            val chargeMin = model.chargeTimeMinutes(simA.arrivalSoc, target)
+            // ranking sees the station's deliverable power and the per-stop setup
+            val chargeMin = model.chargeTimeMinutes(simA.arrivalSoc, target, probe.charger.powerKw) +
+                vehicle.chargingSetupMinutes
             val arrivalSec = legA.durationSec + chargeMin * 60 + legB.durationSec
             val detourKm = (legA.distanceM + legB.distanceM) / 1000.0 - remainingOrigM / 1000.0
             Candidate(

@@ -7,6 +7,8 @@ import com.mg4.routeplanner.FakeLocalChargerLookup
 import com.mg4.routeplanner.FakeRouteFetcher
 import com.mg4.routeplanner.ProductionCalibration
 import com.mg4.routeplanner.data.Calibration
+import com.mg4.routeplanner.data.ConsumptionModel
+import com.mg4.routeplanner.data.VehicleProfile
 import com.mg4.routeplanner.data.VehicleRegistry
 import com.mg4.routeplanner.testCharger
 import kotlinx.coroutines.test.runTest
@@ -26,9 +28,10 @@ class RoutePlannerTest {
         finderMaxCalls: Int = Int.MAX_VALUE,
         calibration: Calibration = FakeCalibration(),
         finder: ChargerFinder = FakeChargerFinder(chargers, finderMaxCalls),
+        vehicleProfile: VehicleProfile = vehicle,
     ): Pair<RoutePlanner, FakeRouteFetcher> {
         val p = RoutePlanner(
-            vehicle = vehicle,
+            vehicle = vehicleProfile,
             calibration = calibration,
             osrm = routes,
             elevation = elevation,
@@ -277,5 +280,74 @@ class RoutePlannerTest {
             "scaled target ${scaledStop.targetSoc} baseline ${baseStop.targetSoc}",
             scaledStop.targetSoc > baseStop.targetSoc,
         )
+    }
+
+    @Test
+    fun `charging setup shifts the plan duration and stop ETA by one constant`() = runTest {
+        val charger = testCharger(id = 1, latitude = 48.8, longitude = 8.05)
+        val withoutSetup = vehicle.copy(chargingSetupMinutes = 0.0)
+        val (withPlanner, _) = planner(chargers = listOf(charger), vehicleProfile = vehicle)
+        val (withoutPlanner, _) = planner(chargers = listOf(charger), vehicleProfile = withoutSetup)
+        val withPlan = withPlanner.planSimple(47.0, 51.047)
+        val withoutPlan = withoutPlanner.planSimple(47.0, 51.047)
+        val withStop = withPlan.stops.single()
+        val withoutStop = withoutPlan.stops.single()
+        assertEquals(vehicle.chargingSetupMinutes, withStop.chargeMinutes - withoutStop.chargeMinutes, 1e-9)
+        assertEquals(vehicle.chargingSetupMinutes, withPlan.durationMinutes - withoutPlan.durationMinutes, 1e-9)
+        // arrivalMinutes stays drive-only: the setup lands in chargeMinutes, so the
+        // stop's departure ETA (arrivalMinutes + chargeMinutes) moves by the constant too
+        assertEquals(withStop.arrivalMinutes, withoutStop.arrivalMinutes, 1e-9)
+        assertEquals(
+            vehicle.chargingSetupMinutes,
+            (withStop.arrivalMinutes + withStop.chargeMinutes) -
+                (withoutStop.arrivalMinutes + withoutStop.chargeMinutes),
+            1e-9,
+        )
+    }
+
+    @Test
+    fun `a 50 kW station yields a strictly later arrival than a 150 kW station`() = runTest {
+        val fast = testCharger(id = 1, name = "Fast", latitude = 48.8, longitude = 8.05, powerKw = 150.0)
+        val slow = testCharger(id = 2, name = "Slow", latitude = 48.8, longitude = 8.05, powerKw = 50.0)
+        val (fastPlanner, _) = planner(chargers = listOf(fast))
+        val (slowPlanner, _) = planner(chargers = listOf(slow))
+        val fastPlan = fastPlanner.planSimple(47.0, 51.047)
+        val slowPlan = slowPlanner.planSimple(47.0, 51.047)
+        val fastStop = fastPlan.stops.single()
+        val slowStop = slowPlan.stops.single()
+        assertEquals(150.0, fastStop.powerKw, 1e-9)
+        assertEquals(50.0, slowStop.powerKw, 1e-9)
+        assertEquals(fastStop.targetSoc, slowStop.targetSoc, 1e-9)
+        assertTrue(
+            "slow=${slowStop.chargeMinutes} fast=${fastStop.chargeMinutes}",
+            slowStop.chargeMinutes > fastStop.chargeMinutes,
+        )
+        assertTrue(
+            "slow=${slowPlan.durationMinutes} fast=${fastPlan.durationMinutes}",
+            slowPlan.durationMinutes > fastPlan.durationMinutes,
+        )
+    }
+
+    @Test
+    fun `the faster station ranks ahead when everything else is equal`() = runTest {
+        // same coordinates: routing, detour and elevation identical; only the
+        // station rating differs, so the arrival-time objective must prefer 150 kW
+        val slow = testCharger(id = 1, name = "Slow", latitude = 48.8, longitude = 8.05, powerKw = 50.0)
+        val fast = testCharger(id = 2, name = "Fast", latitude = 48.8, longitude = 8.05, powerKw = 150.0)
+        val (p, _) = planner(chargers = listOf(slow, fast))
+        val plan = p.planSimple(47.0, 51.047)
+        assertEquals("stops=${plan.stops}", 1, plan.stops.size)
+        assertEquals("Fast", plan.stops.single().name)
+    }
+
+    @Test
+    fun `committed charge minutes match the station-limited model time plus setup`() = runTest {
+        val charger = testCharger(id = 1, latitude = 48.8, longitude = 8.05, powerKw = 50.0)
+        val (p, _) = planner(chargers = listOf(charger))
+        val plan = p.planSimple(47.0, 51.047)
+        val stop = plan.stops.single()
+        val expected = ConsumptionModel(vehicle, FakeCalibration())
+            .chargeTimeMinutes(stop.arrivalSoc, stop.targetSoc, 50.0) + vehicle.chargingSetupMinutes
+        assertEquals(expected, stop.chargeMinutes, 1e-9)
     }
 }
