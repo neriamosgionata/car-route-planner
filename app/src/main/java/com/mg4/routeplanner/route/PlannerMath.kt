@@ -110,6 +110,92 @@ internal fun simulateProfile(
     )
 }
 
+/** one OSRM step's ground length and duration — the per-segment speed source (R6) */
+internal data class StepSpan(val distanceKm: Double, val durationSec: Double)
+
+/** interval speed floor, km/h (KTD5); also the fallback for a degenerate step */
+internal const val SEGMENT_SPEED_FLOOR_KMH = 20.0
+
+/** steps sum to the route distance within this fraction, else the leg falls back */
+private const val STEP_DISTANCE_TOLERANCE = 0.25
+
+/**
+ * Maps OSRM step speeds onto the intervals between consecutive decimated route
+ * samples (KTD5/R6). Returns one speed per interval: index `i` is the speed of
+ * `samples[i-1] -> samples[i]` (index 0 mirrors the first interval; energy
+ * accumulation iterates from 1). An interval's speed is length-weighted over
+ * the step spans it covers (`distance / total time`), so a sample interval
+ * straddling a step boundary gets the blended speed.
+ *
+ * Safeguards:
+ *  - a step with a non-positive duration or distance, or a non-finite speed,
+ *    contributes [floorKmh] instead of dividing by zero;
+ *  - every mapped interval speed is clamped up to [floorKmh];
+ *  - steps are used only when their summed distance matches the route distance
+ *    within [STEP_DISTANCE_TOLERANCE] (25 %); absent, empty or inconsistent
+ *    steps return the route-average [fallbackSpeedKmh] for every interval —
+ *    exactly the pre-step behavior. The fallback is returned as-is (not
+ *    floored), so routes slower than the floor keep their historical energy.
+ */
+internal fun segmentSpeeds(
+    samples: List<Pair<Double, Double>>,
+    steps: List<StepSpan>,
+    routeDistanceKm: Double,
+    fallbackSpeedKmh: Double,
+    floorKmh: Double = SEGMENT_SPEED_FLOOR_KMH,
+): DoubleArray {
+    val n = samples.size
+    if (n < 2) return DoubleArray(n) { fallbackSpeedKmh }
+    val stepsKm = steps.sumOf { it.distanceKm.coerceAtLeast(0.0) }
+    val stepsMatch = steps.isNotEmpty() && routeDistanceKm > 0.0 &&
+        abs(stepsKm - routeDistanceKm) / routeDistanceKm <= STEP_DISTANCE_TOLERANCE
+    if (!stepsMatch) return DoubleArray(n) { fallbackSpeedKmh }
+
+    // step boundaries along the route and each step's mapped speed
+    val stepEndKm = DoubleArray(steps.size)
+    val stepSpeedKmh = DoubleArray(steps.size)
+    var acc = 0.0
+    for (i in steps.indices) {
+        val km = steps[i].distanceKm.coerceAtLeast(0.0)
+        acc += km
+        stepEndKm[i] = acc
+        val mapped = if (km > 0.0 && steps[i].durationSec > 0.0) {
+            km / (steps[i].durationSec / 3600.0)
+        } else {
+            floorKmh
+        }
+        stepSpeedKmh[i] = if (mapped.isFinite()) maxOf(mapped, floorKmh) else floorKmh
+    }
+
+    val out = DoubleArray(n)
+    var posKm = 0.0
+    var stepIdx = 0
+    for (i in 1 until n) {
+        val intervalKm = GeoTools.distanceKm(
+            samples[i - 1].first, samples[i - 1].second,
+            samples[i].first, samples[i].second,
+        )
+        if (intervalKm <= 0.0) {
+            out[i] = fallbackSpeedKmh
+            continue
+        }
+        // walk the step spans this interval covers, accumulating hours
+        var remainingKm = intervalKm
+        var hours = 0.0
+        while (remainingKm > 1e-12) {
+            while (stepIdx < steps.size - 1 && posKm >= stepEndKm[stepIdx] - 1e-9) stepIdx++
+            val stepRemainingKm = (stepEndKm[stepIdx] - posKm).coerceAtLeast(0.0)
+            val chunkKm = if (stepRemainingKm > 1e-9) minOf(remainingKm, stepRemainingKm) else remainingKm
+            hours += chunkKm / stepSpeedKmh[stepIdx]
+            posKm += chunkKm
+            remainingKm -= chunkKm
+        }
+        out[i] = maxOf(floorKmh, intervalKm / hours)
+    }
+    out[0] = out[1]
+    return out
+}
+
 internal fun decimate(coords: List<Pair<Double, Double>>, stepMeters: Double): List<Pair<Double, Double>> {
     val out = mutableListOf(coords.first())
     var last = coords.first()

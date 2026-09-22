@@ -8,6 +8,7 @@ import com.mg4.routeplanner.FakeRouteFetcher
 import com.mg4.routeplanner.ProductionCalibration
 import com.mg4.routeplanner.data.Calibration
 import com.mg4.routeplanner.data.ConsumptionModel
+import com.mg4.routeplanner.data.GeoTools
 import com.mg4.routeplanner.data.VehicleProfile
 import com.mg4.routeplanner.data.VehicleRegistry
 import com.mg4.routeplanner.testCharger
@@ -63,6 +64,78 @@ class RoutePlannerTest {
             assertTrue(plan.points[i].cumulativeKm >= plan.points[i - 1].cumulativeKm)
         }
         assertEquals(plan.arrivalSoc, plan.points.last().soc, 1e-9)
+    }
+
+    @Test
+    fun `mixed step speeds change the arrival SoC versus the route-average profile`() = runTest {
+        // same geometry and duration; only the speed distribution differs (40 then
+        // 130 km/h vs the harmonic-mean route average). The quadratic aero term
+        // makes the step-based profile consume more energy, so its arrival SoC
+        // must sit strictly below the average-speed fake's.
+        val (mixedPlanner, _) = planner(routes = FakeRouteFetcher(stepSpeedsKmh = listOf(40.0, 130.0)))
+        val mixed = mixedPlanner.planSimple(47.0, 48.35)
+        val avgSpeed = mixed.distanceKm / (mixed.durationMinutes / 60.0)
+        val (avgPlanner, _) = planner(routes = FakeRouteFetcher(avgSpeedKmh = avgSpeed))
+        val avg = avgPlanner.planSimple(47.0, 48.35)
+        assertEquals(avg.distanceKm, mixed.distanceKm, 1e-9)
+        assertEquals(avg.durationMinutes, mixed.durationMinutes, 1e-6)
+        assertTrue(
+            "mixed ${mixed.arrivalSoc} avg ${avg.arrivalSoc}",
+            mixed.arrivalSoc < avg.arrivalSoc - 0.01,
+        )
+    }
+
+    @Test
+    fun `step speeds drive the energy profile exactly as the pure mapping says`() = runTest {
+        val fetcher = FakeRouteFetcher(stepSpeedsKmh = listOf(40.0, 130.0))
+        val (p, _) = planner(routes = fetcher)
+        val plan = p.planSimple(47.0, 48.35)
+        val route = fetcher.routes.first()
+        val samples = decimate(GeoTools.decodePolyline(route.geometry, 6), stepMeters = 400.0)
+        val steps = route.legs.flatMap { it.steps }
+            .map { StepSpan(it.distance / 1000.0, it.duration) }
+        val fallback = (route.distance / 1000.0) / (route.duration / 3600.0)
+        val speeds = segmentSpeeds(samples, steps, route.distance / 1000.0, fallback)
+        assertTrue("first interval ${speeds[1]}", kotlin.math.abs(speeds[1] - 40.0) < 0.5)
+        assertTrue("last interval ${speeds[speeds.size - 1]}", kotlin.math.abs(speeds[speeds.size - 1] - 130.0) < 0.5)
+
+        val model = ConsumptionModel(vehicle, FakeCalibration())
+        var energy = 0.0
+        for (i in 1 until samples.size) {
+            val d = GeoTools.distanceKm(
+                samples[i - 1].first, samples[i - 1].second,
+                samples[i].first, samples[i].second,
+            )
+            energy += model.energyKwh(d, speeds[i], 0.0, 0.0, 20.0, 0.0)
+        }
+        assertEquals(energy, plan.totalEnergyKwh, 1e-9)
+    }
+
+    @Test
+    fun `mismatched step distances fall back to the route average`() = runTest {
+        // steps sum to 2x the route distance: the consistency check must drop
+        // them per leg and keep the pre-step route-average energy (no throw)
+        val (mismatchedPlanner, _) = planner(
+            routes = FakeRouteFetcher(stepSpeedsKmh = listOf(40.0, 130.0), stepDistanceScale = 2.0),
+        )
+        val mismatched = mismatchedPlanner.planSimple(47.0, 48.35)
+        val avgSpeed = mismatched.distanceKm / (mismatched.durationMinutes / 60.0)
+        val (avgPlanner, _) = planner(routes = FakeRouteFetcher(avgSpeedKmh = avgSpeed))
+        val avg = avgPlanner.planSimple(47.0, 48.35)
+        assertEquals(avg.arrivalSoc, mismatched.arrivalSoc, 1e-9)
+        assertEquals(avg.totalEnergyKwh, mismatched.totalEnergyKwh, 1e-9)
+    }
+
+    @Test
+    fun `a step-carrying route still commits a charging stop`() = runTest {
+        // smoke for the flat candidate-scoring profile on step-carrying routes
+        val (p, _) = planner(
+            routes = FakeRouteFetcher(stepSpeedsKmh = listOf(40.0, 130.0)),
+            chargers = listOf(testCharger(id = 1, latitude = 48.8, longitude = 8.05)),
+        )
+        val plan = p.planSimple(47.0, 51.047)
+        assertTrue("stops=${plan.stops}", plan.stops.isNotEmpty())
+        assertTrue("arrival ${plan.arrivalSoc}", plan.arrivalSoc >= 0.10 - 1e-9)
     }
 
     @Test

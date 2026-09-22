@@ -25,6 +25,13 @@ class ConsumptionModel(
          * sits below the rating (cable, shared stalls, station degradation).
          */
         const val STATION_DELIVERY_FACTOR = 0.9
+
+        /**
+         * Divide-by-speed guard (R6): for a positive distance the physics uses
+         * at least this speed, so a stopped/crawling segment yields a large but
+         * finite energy instead of +Infinity.
+         */
+        const val MIN_ENERGY_SPEED_KMH = 5.0
     }
 
     /**
@@ -100,8 +107,11 @@ class ConsumptionModel(
         headwindKmh: Double,
     ): Double {
         if (distanceKm <= 0.0) return 0.0
-        val effectiveSpeed = speedKmh + headwindKmh
-        val flatKwh = tractionKw(effectiveSpeed, tempC) / speedKmh * distanceKm
+        // divide-by-speed guard (R6): for positive distance the physics uses at
+        // least MIN_ENERGY_SPEED_KMH, so a stopped/crawling segment stays finite
+        val speed = max(speedKmh, MIN_ENERGY_SPEED_KMH)
+        val effectiveSpeed = speed + headwindKmh
+        val flatKwh = tractionKw(effectiveSpeed, tempC) / speed * distanceKm
         val gainKwh = vehicle.massKg * g * elevationGainM / (vehicle.drivetrainEfficiency * 3.6e6)
         val regenKwh = vehicle.massKg * g * elevationLossM * vehicle.regenEfficiency / 3.6e6
         val total = (flatKwh + gainKwh - regenKwh) * coldBatteryFactor(tempC)

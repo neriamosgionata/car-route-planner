@@ -172,11 +172,24 @@ class ConsumptionModelTest {
     }
 
     @Test
-    fun `zero speed with positive distance divides by zero`() {
-        // pinned behavior: the traction term divides by speed, so the result is +Infinity
-        val result = model().energyKwh(10.0, 0.0, 0.0, 0.0, 20.0, 0.0)
-        assertTrue(result.isInfinite())
-        assertTrue(result > 0.0)
+    fun `zero speed with positive distance is clamped to a finite drain`() {
+        // Deliberate pin change (U5/R6): the traction term divides by speed, so
+        // the physics now clamps the speed to MIN_ENERGY_SPEED_KMH. A stopped or
+        // crawling segment yields a large but FINITE energy (previously +Infinity).
+        // Zero distance still short-circuits to 0.0.
+        val m = model()
+        val result = m.energyKwh(10.0, 0.0, 0.0, 0.0, 20.0, 0.0)
+        assertTrue("energy=$result", result.isFinite())
+        assertTrue("energy=$result", result > 0.0)
+        assertEquals(
+            "the clamp uses exactly MIN_ENERGY_SPEED_KMH",
+            m.energyKwh(10.0, ConsumptionModel.MIN_ENERGY_SPEED_KMH, 0.0, 0.0, 20.0, 0.0),
+            result,
+            1e-12,
+        )
+        // nonsensical negative speeds clamp the same way
+        assertEquals(result, m.energyKwh(10.0, -30.0, 0.0, 0.0, 20.0, 0.0), 1e-12)
+        assertEquals(0.0, m.energyKwh(0.0, 0.0, 0.0, 0.0, 20.0, 0.0), 1e-12)
     }
 
     @Test

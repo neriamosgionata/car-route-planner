@@ -137,7 +137,13 @@ class RoutePlanner(
         val isFeasible: Boolean,
     )
 
-    private data class OsrmRouteLike(val distanceM: Double, val durationSec: Double, val geometry: String)
+    private data class OsrmRouteLike(
+        val distanceM: Double,
+        val durationSec: Double,
+        val geometry: String,
+        /** OSRM step spans in route order (all legs) — the per-segment speed source */
+        val steps: List<StepSpan> = emptyList(),
+    )
 
     /** mutable per-plan accumulators; rewound when backtracking */
     private class PlanState(
@@ -542,10 +548,12 @@ class RoutePlanner(
         if (coords.size < 2) {
             throw IllegalStateException("Route too short or could not be resolved.")
         }
-        val samples = decimate(coords, stepMeters = 400.0)
-            .map { (lat, lon) -> LegSample(lat, lon, 0.0) }
+        val samplesRaw = decimate(coords, stepMeters = 400.0)
+        val samples = samplesRaw.map { (lat, lon) -> LegSample(lat, lon, 0.0) }
         val totalKm = route.distanceM / 1000.0
         val avgSpeed = if (route.durationSec > 0) totalKm / (route.durationSec / 3600.0) else 90.0
+        // per-segment speeds from the route steps; route-average fallback (R6)
+        val speeds = segmentSpeeds(samplesRaw, route.steps, totalKm, avgSpeed)
         val n = samples.size
         val energyAt = DoubleArray(n)
         val gainAt = DoubleArray(n)
@@ -558,7 +566,7 @@ class RoutePlanner(
             )
             cumKmAt[i] = cumKmAt[i - 1] + stepKm
             energyAt[i] = energyAt[i - 1] +
-                model.energyKwh(stepKm, avgSpeed, 0.0, 0.0, weatherCurrent.tempC, weatherCurrent.headwindKmh)
+                model.energyKwh(stepKm, speeds[i], 0.0, 0.0, weatherCurrent.tempC, weatherCurrent.headwindKmh)
         }
         val profile = LegProfile(samples, energyAt, gainAt, lossAt, cumKmAt, avgSpeed)
         if (flatProfileCache.size < 128) flatProfileCache[route.geometry] = profile
@@ -644,7 +652,14 @@ class RoutePlanner(
     }
 
     private fun toRouteLike(r: com.mg4.routeplanner.data.net.OsrmRoute): OsrmRouteLike =
-        OsrmRouteLike(r.distance, r.duration, r.geometry)
+        OsrmRouteLike(
+            distanceM = r.distance,
+            durationSec = r.duration,
+            geometry = r.geometry,
+            // all legs' steps in order; the profile maps them onto its samples (KTD5)
+            steps = r.legs.flatMap { leg -> leg.steps }
+                .map { StepSpan(it.distance / 1000.0, it.duration) },
+        )
 
     private suspend fun cachedRoute(fromLat: Double, fromLon: Double, toLat: Double, toLon: Double): OsrmRouteLike {
         val key = "%.6f,%.6f->%.6f,%.6f".format(fromLat, fromLon, toLat, toLon)
@@ -681,6 +696,8 @@ class RoutePlanner(
         val samples = samplesRaw.mapIndexed { i, (lat, lon) -> LegSample(lat, lon, filteredElevations[i]) }
         val totalKm = route.distanceM / 1000.0
         val avgSpeed = if (route.durationSec > 0) totalKm / (route.durationSec / 3600.0) else 90.0
+        // per-segment speeds from the route steps; route-average fallback (R6)
+        val speeds = segmentSpeeds(samplesRaw, route.steps, totalKm, avgSpeed)
 
         val n = samples.size
         val energyAt = DoubleArray(n)
@@ -697,7 +714,7 @@ class RoutePlanner(
             val elev = samples[i].elev
             val g = max(0.0, elev - prevElev)
             val l = max(0.0, prevElev - elev)
-            val e = model.energyKwh(stepKm, avgSpeed, g, l, weatherCurrent.tempC, weatherCurrent.headwindKmh)
+            val e = model.energyKwh(stepKm, speeds[i], g, l, weatherCurrent.tempC, weatherCurrent.headwindKmh)
             energyAt[i] = energyAt[i - 1] + e
             gainAt[i] = gainAt[i - 1] + g
             lossAt[i] = lossAt[i - 1] + l

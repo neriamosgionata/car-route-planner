@@ -71,12 +71,21 @@ fun testCharger(
  * Planner collaborator fakes. Routes are straight lines encoded as real
  * polylines (geometry length == route distance) so the planner's
  * decode/decimate/energy path runs over a consistent leg.
+ *
+ * [stepSpeedsKmh] splits the leg into equal-distance OSRM steps at the given
+ * speeds (the per-segment speed source, R6); when set the route duration is the
+ * sum of the step durations. [stepDistanceScale] inflates the step distances
+ * without touching durations — the step/geometry mismatch fixture.
  */
 class FakeRouteFetcher(
     private val avgSpeedKmh: Double = 90.0,
     private val pointsPerLeg: Int = 24,
+    private val stepSpeedsKmh: List<Double>? = null,
+    private val stepDistanceScale: Double = 1.0,
 ) : RouteFetcher {
     val calls = mutableListOf<String>()
+    /** every route returned, in fetch order (lets tests rebuild the profile) */
+    val routes = mutableListOf<OsrmRoute>()
 
     override suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute {
         calls += String.format(Locale.US, "%.4f,%.4f->%.4f,%.4f", startLat, startLon, endLat, endLon)
@@ -85,11 +94,33 @@ class FakeRouteFetcher(
             val t = i.toDouble() / pointsPerLeg
             (startLat + (endLat - startLat) * t) to (startLon + (endLon - startLon) * t)
         }
-        return OsrmRoute(
+        val speeds = stepSpeedsKmh
+        val shareKm = if (speeds != null) distKm / speeds.size else 0.0
+        val steps = speeds.orEmpty().map { speed ->
+            com.mg4.routeplanner.data.net.OsrmStep(
+                distance = shareKm * stepDistanceScale * 1000.0,
+                duration = shareKm / speed * 3600.0,
+            )
+        }
+        val durationSec = if (steps.isNotEmpty()) {
+            steps.sumOf { it.duration }
+        } else {
+            distKm / avgSpeedKmh * 3600.0
+        }
+        val route = OsrmRoute(
             distance = distKm * 1000.0,
-            duration = distKm / avgSpeedKmh * 3600.0,
+            duration = durationSec,
             geometry = encodePolyline(coords),
+            legs = listOf(
+                com.mg4.routeplanner.data.net.OsrmLeg(
+                    distance = distKm * 1000.0,
+                    duration = durationSec,
+                    steps = steps,
+                ),
+            ),
         )
+        routes += route
+        return route
     }
 }
 

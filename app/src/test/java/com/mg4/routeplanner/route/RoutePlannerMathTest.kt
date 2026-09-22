@@ -76,6 +76,82 @@ class RoutePlannerMathTest {
         assertEquals(b, out.last())
     }
 
+    // --- per-segment speeds (steps) ---
+
+    /** meridian point ~[km] north of 47 N; haversine distance is proportional to the offset */
+    private fun atKm(km: Double) = (47.0 + km / 111.195) to 8.0
+
+    @Test
+    fun `segment speeds follow each step speed per interval`() {
+        val samples = listOf(atKm(0.0), atKm(10.0), atKm(20.0))
+        val steps = listOf(
+            StepSpan(10.0, 10.0 / 100.0 * 3600.0),
+            StepSpan(10.0, 10.0 / 50.0 * 3600.0),
+        )
+        val speeds = segmentSpeeds(samples, steps, routeDistanceKm = 20.0, fallbackSpeedKmh = 90.0)
+        assertEquals(100.0, speeds[1], 0.5)
+        assertEquals(50.0, speeds[2], 0.5)
+        // index 0 mirrors the first interval; accumulation iterates from 1
+        assertEquals(speeds[1], speeds[0], 0.0)
+    }
+
+    @Test
+    fun `segment speeds are length-weighted across a step boundary`() {
+        val samples = listOf(atKm(0.0), atKm(7.5), atKm(10.0))
+        val steps = listOf(
+            StepSpan(5.0, 5.0 / 100.0 * 3600.0),
+            StepSpan(5.0, 5.0 / 25.0 * 3600.0),
+        )
+        val speeds = segmentSpeeds(samples, steps, routeDistanceKm = 10.0, fallbackSpeedKmh = 90.0)
+        // 5 km at 100 + 2.5 km at 25 = 0.15 h for 7.5 km
+        assertEquals(50.0, speeds[1], 0.5)
+        assertEquals(25.0, speeds[2], 0.5)
+    }
+
+    @Test
+    fun `segment speeds clamp crawling and zero-duration steps to the floor`() {
+        val samples = listOf(atKm(0.0), atKm(10.0), atKm(20.0))
+        val steps = listOf(
+            StepSpan(10.0, 10.0 / 1.0 * 3600.0), // 1 km/h crawl
+            StepSpan(10.0, 0.0),                 // degenerate duration
+        )
+        val speeds = segmentSpeeds(samples, steps, routeDistanceKm = 20.0, fallbackSpeedKmh = 90.0)
+        assertEquals(SEGMENT_SPEED_FLOOR_KMH, speeds[1], 1e-9)
+        assertEquals(SEGMENT_SPEED_FLOOR_KMH, speeds[2], 1e-9)
+    }
+
+    @Test
+    fun `segment speeds fall back to the route average without matching steps`() {
+        val samples = listOf(atKm(0.0), atKm(10.0), atKm(20.0))
+        val fallback = 61.0
+        // absent / empty steps
+        assertEquals(
+            listOf(fallback, fallback, fallback),
+            segmentSpeeds(samples, emptyList(), routeDistanceKm = 20.0, fallbackSpeedKmh = fallback).toList(),
+        )
+        // step distance beyond the ~25% tolerance (here +100%)
+        val mismatched = listOf(
+            StepSpan(20.0, 20.0 / 80.0 * 3600.0),
+            StepSpan(20.0, 20.0 / 80.0 * 3600.0),
+        )
+        assertEquals(
+            listOf(fallback, fallback, fallback),
+            segmentSpeeds(samples, mismatched, routeDistanceKm = 20.0, fallbackSpeedKmh = fallback).toList(),
+        )
+        // the fallback is returned as-is: the floor applies to mapped intervals only
+        val slowFallback = 12.0
+        assertEquals(
+            listOf(slowFallback, slowFallback, slowFallback),
+            segmentSpeeds(samples, emptyList(), routeDistanceKm = 20.0, fallbackSpeedKmh = slowFallback).toList(),
+        )
+        // a deviation inside the tolerance still maps the step speeds
+        val close = listOf(
+            StepSpan(10.4, 10.4 / 80.0 * 3600.0),
+            StepSpan(10.4, 10.4 / 80.0 * 3600.0),
+        )
+        assertEquals(80.0, segmentSpeeds(samples, close, routeDistanceKm = 20.0, fallbackSpeedKmh = fallback)[1], 0.5)
+    }
+
     // --- polyline encoding ---
 
     @Test
