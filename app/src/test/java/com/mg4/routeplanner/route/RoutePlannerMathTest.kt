@@ -175,6 +175,58 @@ class RoutePlannerMathTest {
         assertEquals(0.9, target.last().soc, 1e-12)
     }
 
+    // --- elevation filtering ---
+
+    @Test
+    fun `elevation filter keeps a monotone climb's net gain`() {
+        // 1 m steps sit BELOW the noise threshold: an implementation that gates
+        // every single step on the threshold would flatten the whole climb
+        val raw = (0..40).map { 100.0 + it * 1.0 }
+        val filtered = filterElevations(raw)
+        val rawGain = raw.last() - raw.first()
+        val filteredGain = filtered.last() - filtered.first()
+        assertEquals("filtered=$filtered", rawGain, filteredGain, rawGain * 0.02)
+        assertTrue(
+            "filtered=$filtered",
+            filtered.zipWithNext().all { (a, b) -> b >= a },
+        )
+    }
+
+    @Test
+    fun `elevation filter shrinks a noisy flat profile's phantom gain and loss`() {
+        val raw = (0 until 60).map { if (it % 2 == 0) 300.0 else 304.0 }
+        val filtered = filterElevations(raw)
+        fun gain(list: List<Double>) = list.zipWithNext().sumOf { (a, b) -> maxOf(0.0, b - a) }
+        fun loss(list: List<Double>) = list.zipWithNext().sumOf { (a, b) -> maxOf(0.0, a - b) }
+        assertTrue("gain ${gain(filtered)} vs ${gain(raw)}", gain(filtered) < gain(raw))
+        assertTrue("loss ${loss(filtered)} vs ${loss(raw)}", loss(filtered) < loss(raw))
+        // the residual must be sub-noise, not merely smaller
+        assertTrue("gain ${gain(filtered)}", gain(filtered) < gain(raw) / 10.0)
+        assertTrue("loss ${loss(filtered)}", loss(filtered) < loss(raw) / 10.0)
+    }
+
+    @Test
+    fun `elevation filter accepts a sustained reversal beyond the hysteresis`() {
+        val up = (0..20).map { it * 5.0 }
+        val down = (1..20).map { 100.0 - it * 5.0 }
+        val filtered = filterElevations(up + down)
+        val rawLoss = (up + down).zipWithNext().sumOf { (a, b) -> maxOf(0.0, a - b) }
+        val loss = filtered.zipWithNext().sumOf { (a, b) -> maxOf(0.0, a - b) }
+        // the median clips the single-sample peak by at most half a step and the
+        // hysteresis by at most the noise threshold; a frozen reversal would
+        // lose nearly the whole 100 m descent
+        assertEquals(rawLoss, loss, 6.0)
+        assertEquals(0.0, filtered.last(), 1e-9)
+    }
+
+    @Test
+    fun `elevation filter leaves empty, short and flat inputs unchanged`() {
+        assertEquals(emptyList<Double>(), filterElevations(emptyList()))
+        assertEquals(listOf(312.0), filterElevations(listOf(312.0)))
+        assertEquals(listOf(312.0, 318.0), filterElevations(listOf(312.0, 318.0)))
+        assertEquals(List(10) { 400.0 }, filterElevations(List(10) { 400.0 }))
+    }
+
     @Test
     fun `truncate shortens a list and ignores a no-op size`() {
         val list = mutableListOf(

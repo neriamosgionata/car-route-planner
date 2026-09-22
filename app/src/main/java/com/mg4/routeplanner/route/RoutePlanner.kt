@@ -675,7 +675,10 @@ class RoutePlanner(
             // service down / rate-limited: plan on flat terrain rather than fail
             List(samplesRaw.size) { 0.0 }
         }
-        val samples = samplesRaw.mapIndexed { i, (lat, lon) -> LegSample(lat, lon, elevations[i]) }
+        // DEM noise fabricates climb and regen: gain/loss accumulate on the
+        // filtered profile (R7). Flat fallback stays flat; cache key unchanged.
+        val filteredElevations = filterElevations(elevations)
+        val samples = samplesRaw.mapIndexed { i, (lat, lon) -> LegSample(lat, lon, filteredElevations[i]) }
         val totalKm = route.distanceM / 1000.0
         val avgSpeed = if (route.durationSec > 0) totalKm / (route.durationSec / 3600.0) else 90.0
 

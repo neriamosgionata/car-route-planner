@@ -1,12 +1,16 @@
 package com.mg4.routeplanner.route
 
 import com.mg4.routeplanner.data.GeoTools
+import kotlin.math.abs
 
 /**
  * Pure, deterministic planner math extracted from [RoutePlanner] so it is
  * reachable from JVM tests (the planner itself needs network collaborators).
  * Behavior is unchanged; the planner calls these directly.
  */
+
+/** DEM sampling-noise floor (metres): sub-threshold reversals are not gain/loss */
+private const val ELEVATION_HYSTERESIS_M = 2.0
 
 /** one decimated route sample with its elevation */
 internal data class LegSample(val lat: Double, val lon: Double, val elev: Double)
@@ -121,6 +125,62 @@ internal fun decimate(coords: List<Pair<Double, Double>>, stepMeters: Double): L
     }
     if (out.last() != coords.last()) out.add(coords.last())
     return out
+}
+
+/**
+ * Smooths a sampled elevation profile before gain/loss accumulation.
+ *
+ * DEM samples are a surface model (canopy, buildings), so raw consecutive
+ * differences fabricate climb and regen. Three passes:
+ *  1. 3-point median removes single-sample spikes;
+ *  2. 3-point moving average removes remaining high-frequency jitter
+ *     (edges pass through — a partial window would bias the endpoints and
+ *     shave real gain off a ramp);
+ *  3. hysteresis follows continued movement in the current direction (however
+ *     small each step) and suppresses reversals smaller than the noise floor;
+ *     opposite movement accumulates against the confirmed value until it
+ *     exceeds [ELEVATION_HYSTERESIS_M], then the reversal is accepted whole.
+ *
+ * Inputs shorter than the filter window pass through unchanged. Pinned by
+ * RoutePlannerMathTest (monotone ramp gain, noisy-flat phantom gain/loss).
+ */
+internal fun filterElevations(raw: List<Double>): List<Double> {
+    if (raw.size < 3) return raw.toList()
+    val n = raw.size
+
+    val median = DoubleArray(n)
+    for (i in 0 until n) {
+        val a = raw[maxOf(0, i - 1)]
+        val b = raw[i]
+        val c = raw[minOf(n - 1, i + 1)]
+        median[i] = maxOf(minOf(a, b), minOf(maxOf(a, b), c))
+    }
+
+    val smooth = DoubleArray(n)
+    smooth[0] = median[0]
+    smooth[n - 1] = median[n - 1]
+    for (i in 1 until n - 1) {
+        smooth[i] = (median[i - 1] + median[i] + median[i + 1]) / 3.0
+    }
+
+    val out = DoubleArray(n)
+    out[0] = smooth[0]
+    var confirmed = smooth[0]
+    var trend = 0
+    for (i in 1 until n) {
+        val delta = smooth[i] - confirmed
+        val accept = when {
+            trend == 0 -> abs(delta) >= ELEVATION_HYSTERESIS_M
+            trend > 0 -> delta >= 0.0 || delta <= -ELEVATION_HYSTERESIS_M
+            else -> delta <= 0.0 || delta >= ELEVATION_HYSTERESIS_M
+        }
+        if (accept) {
+            confirmed = smooth[i]
+            if (delta > 0.0) trend = 1 else if (delta < 0.0) trend = -1
+        }
+        out[i] = confirmed
+    }
+    return out.toList()
 }
 
 internal fun encodePolyline(coords: List<Pair<Double, Double>>, precision: Int = 6): String {

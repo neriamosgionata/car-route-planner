@@ -183,6 +183,20 @@ class RoutePlannerTest {
     }
 
     @Test
+    fun `a monotone ramp's elevation gain survives profile filtering`() = runTest {
+        // the ramp fixture is the only elevation source: the plan's gain must
+        // reflect it instead of being flattened by the noise filter
+        val elevation = FakeElevationFetcher().apply {
+            rampHeightM = 1200.0
+            rampWhenFirstLonNear = 8.0
+        }
+        val (p, _) = planner(elevation = elevation)
+        val plan = p.planSimple(47.0, 48.35)
+        assertTrue("gain ${plan.elevationGainM}", plan.elevationGainM > 1200.0 * 0.95)
+        assertEquals(0.0, plan.elevationLossM, 1e-9)
+    }
+
+    @Test
     fun `elevation failure degrades to a flat plan`() = runTest {
         val elevation = FakeElevationFetcher().apply { fail = true }
         val (p, _) = planner(
