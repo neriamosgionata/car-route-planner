@@ -63,17 +63,19 @@ internal fun qualifyChargers(
     limit: Int = ChargerStore.RETAINED_CANDIDATE_CAP,
 ): List<OcmClient.Charger> {
     val byId = LinkedHashMap<Long, OcmClient.Charger>()
+    val distanceById = HashMap<Long, Double>()
     for (c in chargers) {
         if (c.powerKw < minPowerKw) continue
         if (fastOnly && !isFastConnector(c.connector)) continue
-        if (GeoTools.distanceKm(centerLat, centerLon, c.latitude, c.longitude) > radiusKm) continue
-        byId.putIfAbsent(c.id, c)
+        val distance = GeoTools.distanceKm(centerLat, centerLon, c.latitude, c.longitude)
+        if (distance > radiusKm) continue
+        if (byId.putIfAbsent(c.id, c) == null) distanceById[c.id] = distance
     }
     return byId.values
         .sortedWith(
             compareByDescending<OcmClient.Charger> { it.isOperational }
                 .thenByDescending { it.powerKw }
-                .thenBy { GeoTools.distanceKm(centerLat, centerLon, it.latitude, it.longitude) }
+                .thenBy { distanceById[it.id] ?: Double.MAX_VALUE }
         )
         .take(ChargerStore.retainedQueryLimit(limit))
 }
