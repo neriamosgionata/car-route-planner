@@ -164,7 +164,10 @@ object LiveProjection {
                 arrivalSoc = arrival,
                 targetSoc = target,
                 chargeKwh = (target - arrival).coerceAtLeast(0.0) * vehicle.batteryUsableKwh,
-                chargeMinutes = model.chargeTimeMinutes(arrival, target),
+                // same convention as the planner: station power caps the curve
+                // and the per-stop setup is inside chargeMinutes
+                chargeMinutes = model.chargeTimeMinutes(arrival, target, stop.powerKw) +
+                    vehicle.chargingSetupMinutes,
                 // drive time from NOW (passed stops are dropped from the list)
                 arrivalMinutes = (stop.distanceFromStartKm - distanceDrivenKm) / speed * 60.0,
             )

@@ -9,6 +9,9 @@ import com.mg4.routeplanner.obd.ObdState
 import com.mg4.routeplanner.route.ChargingStop
 import com.mg4.routeplanner.route.ChargerFinder
 import com.mg4.routeplanner.route.ElevationFetcher
+import com.mg4.routeplanner.route.LocalChargerLookup
+import com.mg4.routeplanner.route.MatrixFetcher
+import com.mg4.routeplanner.route.OsrmMatrix
 import com.mg4.routeplanner.route.PlanResult
 import com.mg4.routeplanner.route.RouteFetcher
 import com.mg4.routeplanner.route.RoutePoint
@@ -70,24 +73,107 @@ fun testCharger(
  * Planner collaborator fakes. Routes are straight lines encoded as real
  * polylines (geometry length == route distance) so the planner's
  * decode/decimate/energy path runs over a consistent leg.
+ *
+ * [stepSpeedsKmh] splits the leg into equal-distance OSRM steps at the given
+ * speeds (the per-segment speed source, R6); when set the route duration is the
+ * sum of the step durations. [stepDistanceScale] inflates the step distances
+ * without touching durations — the step/geometry mismatch fixture.
  */
 class FakeRouteFetcher(
     private val avgSpeedKmh: Double = 90.0,
     private val pointsPerLeg: Int = 24,
+    private val stepSpeedsKmh: List<Double>? = null,
+    private val stepDistanceScale: Double = 1.0,
 ) : RouteFetcher {
     val calls = mutableListOf<String>()
+    /** every route returned, in fetch order (lets tests rebuild the profile) */
+    val routes = mutableListOf<OsrmRoute>()
+
+    /** routes matching this predicate throw — the stage-2 failure fixture */
+    var failWhen: ((Double, Double, Double, Double) -> Boolean)? = null
+
+    /** invoked with the 1-based call number after each call is recorded */
+    var onCall: ((Int) -> Unit)? = null
 
     override suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute {
         calls += String.format(Locale.US, "%.4f,%.4f->%.4f,%.4f", startLat, startLon, endLat, endLon)
+        onCall?.invoke(calls.size)
+        failWhen?.let { if (it(startLat, startLon, endLat, endLon)) throw IllegalStateException("route unavailable") }
         val distKm = GeoTools.distanceKm(startLat, startLon, endLat, endLon)
         val coords = (0..pointsPerLeg).map { i ->
             val t = i.toDouble() / pointsPerLeg
             (startLat + (endLat - startLat) * t) to (startLon + (endLon - startLon) * t)
         }
-        return OsrmRoute(
+        val speeds = stepSpeedsKmh
+        val shareKm = if (speeds != null) distKm / speeds.size else 0.0
+        val steps = speeds.orEmpty().map { speed ->
+            com.mg4.routeplanner.data.net.OsrmStep(
+                distance = shareKm * stepDistanceScale * 1000.0,
+                duration = shareKm / speed * 3600.0,
+            )
+        }
+        val durationSec = if (steps.isNotEmpty()) {
+            steps.sumOf { it.duration }
+        } else {
+            distKm / avgSpeedKmh * 3600.0
+        }
+        val route = OsrmRoute(
             distance = distKm * 1000.0,
-            duration = distKm / avgSpeedKmh * 3600.0,
+            duration = durationSec,
             geometry = encodePolyline(coords),
+            legs = listOf(
+                com.mg4.routeplanner.data.net.OsrmLeg(
+                    distance = distKm * 1000.0,
+                    duration = durationSec,
+                    steps = steps,
+                ),
+            ),
+        )
+        routes += route
+        return route
+    }
+}
+
+/**
+ * OSRM `table` fake: straight-line pairs scaled by [roadFactor] at [speedKmh],
+ * overridable per pair. Records every call so tests can pin the matrix traffic
+ * and the probe/seed/destination coordinate shape.
+ */
+class FakeMatrixFetcher(
+    // deliberately DIFFERENT from RoutePlanner.estimateLeg (1.3 / 95 km/h) so a
+    // table refinement is never a numerical no-op: tests can prove the matrix
+    // response actually drives the stage-2 order
+    private val roadFactor: Double = 1.15,
+    private val speedKmh: Double = 75.0,
+) : MatrixFetcher {
+    data class TableCall(
+        val sources: List<Pair<Double, Double>>,
+        val destinations: List<Pair<Double, Double>>,
+    )
+
+    val calls = mutableListOf<TableCall>()
+
+    /** set to simulate a table outage (the planner must fall back to stage 1) */
+    var failWith: Exception? = null
+
+    /** per-pair (distanceM, durationSec) override; null = computed default */
+    var override: ((Double, Double, Double, Double) -> Pair<Double, Double>?)? = null
+
+    override suspend fun table(
+        sources: List<Pair<Double, Double>>,
+        destinations: List<Pair<Double, Double>>,
+    ): OsrmMatrix {
+        calls += TableCall(sources, destinations)
+        failWith?.let { throw it }
+        fun pair(s: Pair<Double, Double>, d: Pair<Double, Double>): Pair<Double, Double> {
+            override?.invoke(s.first, s.second, d.first, d.second)?.let { return it }
+            val km = GeoTools.distanceKm(s.first, s.second, d.first, d.second)
+            val distM = km * roadFactor * 1000.0
+            return distM to (km * roadFactor / speedKmh * 3600.0)
+        }
+        return OsrmMatrix(
+            durationsSec = sources.map { s -> destinations.map { d -> pair(s, d).second } },
+            distancesM = sources.map { s -> destinations.map { d -> pair(s, d).first } },
         )
     }
 }
@@ -119,6 +205,9 @@ class FakeChargerFinder(
 ) : ChargerFinder {
     var calls = 0
 
+    /** set to simulate blank key / 429 / network failure on every call */
+    var failWith: Exception? = null
+
     override suspend fun nearby(
         lat: Double,
         lon: Double,
@@ -128,6 +217,7 @@ class FakeChargerFinder(
         fastOnly: Boolean,
     ): OcmClient.NearbyResult {
         calls++
+        failWith?.let { throw it }
         return if (calls <= maxCalls) {
             OcmClient.NearbyResult(chargers, chargers.size)
         } else {
@@ -136,9 +226,51 @@ class FakeChargerFinder(
     }
 }
 
-class FakeWeatherFetcher(private val tempC: Double = 20.0, private val windKmh: Double = 0.0) : WeatherFetcher {
+/**
+ * Local charger lookup fake backing the cached-sourcing composite. Deliberately
+ * ignores radius and limit: the composite must bound and qualify the rows.
+ */
+class FakeLocalChargerLookup(
+    initial: List<OcmClient.Charger> = emptyList(),
+) : LocalChargerLookup {
+    val stored = initial.toMutableList()
+    var calls = 0
+        private set
+    var lastLimit = -1
+        private set
+
+    /** mirrors the store's upsert-by-id merge */
+    fun merge(chargers: List<OcmClient.Charger>) {
+        for (c in chargers) {
+            stored.removeAll { it.id == c.id }
+            stored.add(c)
+        }
+    }
+
+    override suspend fun findNear(
+        lat: Double,
+        lon: Double,
+        radiusKm: Double,
+        minPowerKw: Double,
+        limit: Int,
+        fastOnly: Boolean,
+    ): List<OcmClient.Charger> {
+        calls++
+        lastLimit = limit
+        return stored.toList()
+    }
+}
+
+class FakeWeatherFetcher(
+    private val tempC: Double = 20.0,
+    private val windKmh: Double = 0.0,
+    /** Open-Meteo `wind_direction_10m`: degrees the wind blows FROM; null = absent */
+    private val windDirectionDeg: Double? = null,
+) : WeatherFetcher {
     override suspend fun current(lat: Double, lon: Double): WeatherResponse =
-        WeatherResponse(current = com.mg4.routeplanner.data.net.WeatherCurrent(tempC, windKmh))
+        WeatherResponse(
+            current = com.mg4.routeplanner.data.net.WeatherCurrent(tempC, windKmh, windDirectionDeg),
+        )
 }
 
 fun testPlan(

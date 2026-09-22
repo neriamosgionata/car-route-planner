@@ -71,6 +71,25 @@ class NetDtosTest {
     }
 
     @Test
+    fun `weather response decodes the wind direction`() {
+        val resp = json.decodeFromString(
+            WeatherResponse.serializer(),
+            """{"current":{"temperature_2m":12.5,"wind_speed_10m":30.0,"wind_direction_10m":225.0}}""",
+        )
+        assertEquals(225.0, resp.current?.wind_direction_10m!!, 1e-9)
+    }
+
+    @Test
+    fun `weather response tolerates a missing wind direction`() {
+        val resp = json.decodeFromString(
+            WeatherResponse.serializer(),
+            """{"current":{"temperature_2m":12.5,"wind_speed_10m":30.0}}""",
+        )
+        assertEquals(30.0, resp.current?.wind_speed_10m!!, 1e-9)
+        assertNull(resp.current?.wind_direction_10m)
+    }
+
+    @Test
     fun `weather response tolerates a missing current block`() {
         val resp = json.decodeFromString(WeatherResponse.serializer(), """{"latitude":47.0}""")
         assertNull(resp.current)

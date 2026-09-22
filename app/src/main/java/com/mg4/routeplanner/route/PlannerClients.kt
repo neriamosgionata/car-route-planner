@@ -14,12 +14,57 @@ interface RouteFetcher {
     suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute
 }
 
+/**
+ * OSRM `table` result (KTD2): rows = sources, columns = destinations; a null
+ * cell means the pair is unreachable. Durations are seconds, distances meters.
+ */
+data class OsrmMatrix(
+    val durationsSec: List<List<Double?>>,
+    val distancesM: List<List<Double?>>,
+)
+
+/**
+ * Read-side OSRM matrix collaborator, implemented by the concrete OSRM client
+ * and faked in tests. One call returns real distances/durations for every
+ * source→destination pair, replacing per-candidate route calls for ranking.
+ */
+interface MatrixFetcher {
+    suspend fun table(
+        sources: List<Pair<Double, Double>>,
+        destinations: List<Pair<Double, Double>>,
+    ): OsrmMatrix
+
+    companion object {
+        /** OSRM rejects table requests over 100 coordinates (101 → TooBig). */
+        const val MAX_COORDINATES = 100
+    }
+}
+
 interface ElevationFetcher {
     suspend fun elevations(points: List<Pair<Double, Double>>): List<Double>
 }
 
 interface WeatherFetcher {
     suspend fun current(lat: Double, lon: Double): WeatherResponse
+}
+
+/**
+ * Why a charger source ended up with (or without) candidates. The planner
+ * turns the cache/OCM causes into an actionable failure message (R12);
+ * [OK] keeps the reachability message.
+ */
+enum class ChargerSourcingOutcome {
+    /** candidates were found (cache or live OCM) */
+    OK,
+
+    /** no cached rows and the live OCM call returned none either */
+    CACHE_EMPTY,
+
+    /** no cached rows and the live OCM call failed or was not configured */
+    OCM_UNAVAILABLE,
+
+    /** rows existed but none passed power/connector/radius qualification */
+    NO_CANDIDATES,
 }
 
 interface ChargerFinder {
@@ -31,4 +76,27 @@ interface ChargerFinder {
         limit: Int = 100,
         fastOnly: Boolean = true,
     ): OcmClient.NearbyResult
+
+    /**
+     * Aggregate sourcing outcome of this instance's lookups; read by the
+     * planner on failure. Defaults to [ChargerSourcingOutcome.OK] so legacy
+     * finders and fakes stay valid without changes.
+     */
+    val sourcingOutcome: ChargerSourcingOutcome get() = ChargerSourcingOutcome.OK
+}
+
+/**
+ * Read-side local charger lookup (KTD1). The Room-backed implementation lives
+ * in `data/ChargerSourcing.kt`; JVM tests fake it. Implementations must keep
+ * every query bounded (bbox + limit) and must never write coverage records.
+ */
+interface LocalChargerLookup {
+    suspend fun findNear(
+        lat: Double,
+        lon: Double,
+        radiusKm: Double,
+        minPowerKw: Double,
+        limit: Int,
+        fastOnly: Boolean,
+    ): List<OcmClient.Charger>
 }

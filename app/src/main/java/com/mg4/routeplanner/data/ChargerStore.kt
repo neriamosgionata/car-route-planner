@@ -29,6 +29,15 @@ object ChargerStore {
     /** how long a coverage record stays fresh before we re-fetch that area */
     const val COVERAGE_FRESHNESS_MS = 7L * 24 * 3600 * 1000
 
+    /**
+     * Upper bound of rows any planner-facing local query may return: a dense
+     * motorway corridor must never materialize its whole bounding box.
+     */
+    const val RETAINED_CANDIDATE_CAP = 240
+
+    /** clamps a requested result count to a bounded, positive query limit */
+    fun retainedQueryLimit(requested: Int): Int = requested.coerceIn(1, RETAINED_CANDIDATE_CAP)
+
     @Volatile
     private var db: ChargerDatabase? = null
 
@@ -181,6 +190,26 @@ interface ChargerDao {
 
     @Query("SELECT * FROM chargers WHERE latitude BETWEEN :lat0 AND :lat1 AND longitude BETWEEN :lon0 AND :lon1")
     suspend fun inBounds(lat0: Double, lat1: Double, lon0: Double, lon1: Double): List<ChargerEntity>
+
+    /**
+     * Planner-facing bounded lookup: power-filtered, optional fast-connector
+     * filter (so the LIMIT cannot truncate a qualifying fast row behind AC
+     * rows), operational-first and power-ordered, capped by the retained-
+     * candidate limit. No index is added on purpose (a Room version bump would
+     * destructively wipe the cache).
+     */
+    @Query(
+        """SELECT * FROM chargers
+           WHERE latitude BETWEEN :lat0 AND :lat1 AND longitude BETWEEN :lon0 AND :lon1
+             AND powerKw >= :minPowerKw
+             AND (:fastOnly = 0 OR connector LIKE '%ccs%' OR connector LIKE '%chademo%')
+           ORDER BY isOperational DESC, powerKw DESC
+           LIMIT :limit"""
+    )
+    suspend fun inBoundsPowerOrdered(
+        lat0: Double, lat1: Double, lon0: Double, lon1: Double,
+        minPowerKw: Double, fastOnly: Boolean, limit: Int,
+    ): List<ChargerEntity>
 
     /**
      * Zoom-dependent clustering: group chargers in the box into grid cells of

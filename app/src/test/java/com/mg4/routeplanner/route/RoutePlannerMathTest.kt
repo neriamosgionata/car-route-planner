@@ -76,6 +76,99 @@ class RoutePlannerMathTest {
         assertEquals(b, out.last())
     }
 
+    // --- per-segment speeds (steps) ---
+
+    /** meridian point ~[km] north of 47 N; haversine distance is proportional to the offset */
+    private fun atKm(km: Double) = (47.0 + km / 111.195) to 8.0
+
+    @Test
+    fun `segment speeds follow each step speed per interval`() {
+        val samples = listOf(atKm(0.0), atKm(10.0), atKm(20.0))
+        val steps = listOf(
+            StepSpan(10.0, 10.0 / 100.0 * 3600.0),
+            StepSpan(10.0, 10.0 / 50.0 * 3600.0),
+        )
+        val speeds = segmentSpeeds(samples, steps, routeDistanceKm = 20.0, fallbackSpeedKmh = 90.0)
+        assertEquals(100.0, speeds[1], 0.5)
+        assertEquals(50.0, speeds[2], 0.5)
+        // index 0 mirrors the first interval; accumulation iterates from 1
+        assertEquals(speeds[1], speeds[0], 0.0)
+    }
+
+    @Test
+    fun `segment speeds are length-weighted across a step boundary`() {
+        val samples = listOf(atKm(0.0), atKm(7.5), atKm(10.0))
+        val steps = listOf(
+            StepSpan(5.0, 5.0 / 100.0 * 3600.0),
+            StepSpan(5.0, 5.0 / 25.0 * 3600.0),
+        )
+        val speeds = segmentSpeeds(samples, steps, routeDistanceKm = 10.0, fallbackSpeedKmh = 90.0)
+        // 5 km at 100 + 2.5 km at 25 = 0.15 h for 7.5 km
+        assertEquals(50.0, speeds[1], 0.5)
+        assertEquals(25.0, speeds[2], 0.5)
+    }
+
+    @Test
+    fun `segment speeds clamp crawling and zero-duration steps to the floor`() {
+        val samples = listOf(atKm(0.0), atKm(10.0), atKm(20.0))
+        val steps = listOf(
+            StepSpan(10.0, 10.0 / 1.0 * 3600.0), // 1 km/h crawl
+            StepSpan(10.0, 0.0),                 // degenerate duration
+        )
+        val speeds = segmentSpeeds(samples, steps, routeDistanceKm = 20.0, fallbackSpeedKmh = 90.0)
+        assertEquals(SEGMENT_SPEED_FLOOR_KMH, speeds[1], 1e-9)
+        assertEquals(SEGMENT_SPEED_FLOOR_KMH, speeds[2], 1e-9)
+    }
+
+    @Test
+    fun `segment speeds map sinuous routes in road-distance space`() {
+        // two legs at a right angle: ~31.7 km great-circle, 60 km of road
+        val samples = listOf(47.0 to 8.0, 47.0 to 8.2, 47.15 to 8.2)
+        val steps = listOf(
+            StepSpan(30.0, 30.0 / 100.0 * 3600.0), // fast half
+            StepSpan(30.0, 30.0 / 20.0 * 3600.0),  // slow half
+        )
+        val speeds = segmentSpeeds(samples, steps, routeDistanceKm = 60.0, fallbackSpeedKmh = 90.0)
+
+        // the first interval ends before the 30 km boundary in road space
+        assertEquals(100.0, speeds[1], 1e-6)
+        // the second is mostly the slow half; a crow-flight cursor would score
+        // it ~69 km/h and understate the energy
+        assertTrue("speeds=${speeds.toList()}", speeds[2] < 30.0)
+    }
+
+    @Test
+    fun `segment speeds fall back to the route average without matching steps`() {
+        val samples = listOf(atKm(0.0), atKm(10.0), atKm(20.0))
+        val fallback = 61.0
+        // absent / empty steps
+        assertEquals(
+            listOf(fallback, fallback, fallback),
+            segmentSpeeds(samples, emptyList(), routeDistanceKm = 20.0, fallbackSpeedKmh = fallback).toList(),
+        )
+        // step distance beyond the ~25% tolerance (here +100%)
+        val mismatched = listOf(
+            StepSpan(20.0, 20.0 / 80.0 * 3600.0),
+            StepSpan(20.0, 20.0 / 80.0 * 3600.0),
+        )
+        assertEquals(
+            listOf(fallback, fallback, fallback),
+            segmentSpeeds(samples, mismatched, routeDistanceKm = 20.0, fallbackSpeedKmh = fallback).toList(),
+        )
+        // the fallback is returned as-is: the floor applies to mapped intervals only
+        val slowFallback = 12.0
+        assertEquals(
+            listOf(slowFallback, slowFallback, slowFallback),
+            segmentSpeeds(samples, emptyList(), routeDistanceKm = 20.0, fallbackSpeedKmh = slowFallback).toList(),
+        )
+        // a deviation inside the tolerance still maps the step speeds
+        val close = listOf(
+            StepSpan(10.4, 10.4 / 80.0 * 3600.0),
+            StepSpan(10.4, 10.4 / 80.0 * 3600.0),
+        )
+        assertEquals(80.0, segmentSpeeds(samples, close, routeDistanceKm = 20.0, fallbackSpeedKmh = fallback)[1], 0.5)
+    }
+
     // --- polyline encoding ---
 
     @Test
@@ -173,6 +266,58 @@ class RoutePlannerMathTest {
         assertEquals(1, appended)
         assertEquals(2, target.size)
         assertEquals(0.9, target.last().soc, 1e-12)
+    }
+
+    // --- elevation filtering ---
+
+    @Test
+    fun `elevation filter keeps a monotone climb's net gain`() {
+        // 1 m steps sit BELOW the noise threshold: an implementation that gates
+        // every single step on the threshold would flatten the whole climb
+        val raw = (0..40).map { 100.0 + it * 1.0 }
+        val filtered = filterElevations(raw)
+        val rawGain = raw.last() - raw.first()
+        val filteredGain = filtered.last() - filtered.first()
+        assertEquals("filtered=$filtered", rawGain, filteredGain, rawGain * 0.02)
+        assertTrue(
+            "filtered=$filtered",
+            filtered.zipWithNext().all { (a, b) -> b >= a },
+        )
+    }
+
+    @Test
+    fun `elevation filter shrinks a noisy flat profile's phantom gain and loss`() {
+        val raw = (0 until 60).map { if (it % 2 == 0) 300.0 else 304.0 }
+        val filtered = filterElevations(raw)
+        fun gain(list: List<Double>) = list.zipWithNext().sumOf { (a, b) -> maxOf(0.0, b - a) }
+        fun loss(list: List<Double>) = list.zipWithNext().sumOf { (a, b) -> maxOf(0.0, a - b) }
+        assertTrue("gain ${gain(filtered)} vs ${gain(raw)}", gain(filtered) < gain(raw))
+        assertTrue("loss ${loss(filtered)} vs ${loss(raw)}", loss(filtered) < loss(raw))
+        // the residual must be sub-noise, not merely smaller
+        assertTrue("gain ${gain(filtered)}", gain(filtered) < gain(raw) / 10.0)
+        assertTrue("loss ${loss(filtered)}", loss(filtered) < loss(raw) / 10.0)
+    }
+
+    @Test
+    fun `elevation filter accepts a sustained reversal beyond the hysteresis`() {
+        val up = (0..20).map { it * 5.0 }
+        val down = (1..20).map { 100.0 - it * 5.0 }
+        val filtered = filterElevations(up + down)
+        val rawLoss = (up + down).zipWithNext().sumOf { (a, b) -> maxOf(0.0, a - b) }
+        val loss = filtered.zipWithNext().sumOf { (a, b) -> maxOf(0.0, a - b) }
+        // the median clips the single-sample peak by at most half a step and the
+        // hysteresis by at most the noise threshold; a frozen reversal would
+        // lose nearly the whole 100 m descent
+        assertEquals(rawLoss, loss, 6.0)
+        assertEquals(0.0, filtered.last(), 1e-9)
+    }
+
+    @Test
+    fun `elevation filter leaves empty, short and flat inputs unchanged`() {
+        assertEquals(emptyList<Double>(), filterElevations(emptyList()))
+        assertEquals(listOf(312.0), filterElevations(listOf(312.0)))
+        assertEquals(listOf(312.0, 318.0), filterElevations(listOf(312.0, 318.0)))
+        assertEquals(List(10) { 400.0 }, filterElevations(List(10) { 400.0 }))
     }
 
     @Test

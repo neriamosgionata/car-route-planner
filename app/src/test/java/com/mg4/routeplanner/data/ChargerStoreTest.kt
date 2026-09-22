@@ -71,6 +71,21 @@ class ChargerStoreTest {
     }
 
     @Test
+    fun `retained query limit is always bounded by the retained-candidate cap`() {
+        assertEquals(
+            ChargerStore.RETAINED_CANDIDATE_CAP,
+            ChargerStore.retainedQueryLimit(Int.MAX_VALUE),
+        )
+        assertEquals(
+            ChargerStore.RETAINED_CANDIDATE_CAP,
+            ChargerStore.retainedQueryLimit(ChargerStore.RETAINED_CANDIDATE_CAP + 1),
+        )
+        assertEquals(10, ChargerStore.retainedQueryLimit(10))
+        assertEquals(1, ChargerStore.retainedQueryLimit(0))
+        assertEquals(1, ChargerStore.retainedQueryLimit(-5))
+    }
+
+    @Test
     fun `entity round-trips all mapped charger fields`() {
         val original = testCharger(
             id = 42L,

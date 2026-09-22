@@ -40,6 +40,15 @@ data class OsrmManeuver(
     val location: List<Double> = emptyList(),
 )
 
+/** OSRM `table` response; rows = sources, columns = destinations, null = unreachable. */
+@Serializable
+data class OsrmTableResponse(
+    val code: String,
+    val message: String? = null,
+    val durations: List<List<Double?>> = emptyList(),
+    val distances: List<List<Double?>> = emptyList(),
+)
+
 @Serializable
 data class ElevationResponse(
     val elevation: List<Double> = emptyList(),
@@ -56,6 +65,8 @@ data class WeatherResponse(
 data class WeatherCurrent(
     val temperature_2m: Double? = null,
     val wind_speed_10m: Double? = null,
+    /** meteorological convention: degrees the wind blows FROM (0 = north) */
+    val wind_direction_10m: Double? = null,
 )
 
 @Serializable

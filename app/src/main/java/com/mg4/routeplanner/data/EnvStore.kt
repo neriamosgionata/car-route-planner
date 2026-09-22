@@ -49,6 +49,7 @@ object EnvStore {
     private lateinit var prefs: SharedPreferences
 
     fun init(context: Context) {
+        if (::prefs.isInitialized) return
         prefs = context.getSharedPreferences("env", Context.MODE_PRIVATE)
     }
 

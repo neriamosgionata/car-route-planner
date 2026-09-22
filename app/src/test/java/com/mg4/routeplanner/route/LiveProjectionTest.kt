@@ -1,6 +1,7 @@
 package com.mg4.routeplanner.route
 
 import com.mg4.routeplanner.FakeCalibration
+import com.mg4.routeplanner.data.ConsumptionModel
 import com.mg4.routeplanner.data.VehicleRegistry
 import com.mg4.routeplanner.routePoint
 import com.mg4.routeplanner.testPlan
@@ -36,8 +37,8 @@ class LiveProjectionTest {
         )
     }
 
-    private fun stop(km: Double, target: Double = 0.5) = ChargingStop(
-        name = "S", latitude = 47.5, longitude = 8.0, powerKw = 150.0,
+    private fun stop(km: Double, target: Double = 0.5, powerKw: Double = 150.0) = ChargingStop(
+        name = "S", latitude = 47.5, longitude = 8.0, powerKw = powerKw,
         connector = "CCS", arrivalSoc = 0.4, targetSoc = target,
         chargeKwh = 1.0, chargeMinutes = 10.0, distanceFromStartKm = km,
         detourKm = 0.0, arrivalMinutes = 30.0,
@@ -276,10 +277,45 @@ class LiveProjectionTest {
         // same SoC math, but the 0.55x cold derate stretches the charge time
         assertEquals(warm.stops.single().arrivalSoc, cold.stops.single().arrivalSoc, 1e-12)
         assertEquals(warm.stops.single().targetSoc, cold.stops.single().targetSoc, 1e-12)
+        // the setup constant is temperature-independent: only the modeled
+        // charge time scales inversely with the derate
+        val setup = vehicle.chargingSetupMinutes
         assertEquals(
-            warm.stops.single().chargeMinutes / 0.55,
+            (warm.stops.single().chargeMinutes - setup) / 0.55 + setup,
             cold.stops.single().chargeMinutes,
             1e-9,
         )
+    }
+
+    @Test
+    fun `projected charge minutes use the stop's station power plus setup`() {
+        val projected = LiveProjection.project(
+            plan(stops = listOf(stop(60.0, target = 0.5, powerKw = 50.0))), vehicle, cal,
+            socPercent = 70.0, anchorSocPercent = 100.0, anchorKm = 0.0,
+            distanceDrivenKm = 25.0, liveAvgSpeedKmh = 100.0,
+            destBufferSoc = 0.20,
+        )!!
+        val s = projected.stops.single()
+        val expected = ConsumptionModel(vehicle, cal)
+            .chargeTimeMinutes(s.arrivalSoc, s.targetSoc, 50.0) + vehicle.chargingSetupMinutes
+        assertEquals(expected, s.chargeMinutes, 1e-9)
+        assertEquals(45.0 + s.chargeMinutes, projected.durationMinutes, 1e-9)
+    }
+
+    @Test
+    fun `a 50 kW stop projects longer than a 150 kW stop at the same SoC window`() {
+        fun projected(powerKw: Double): PlanResult {
+            return LiveProjection.project(
+                plan(stops = listOf(stop(60.0, target = 0.5, powerKw = powerKw))), vehicle, cal,
+                socPercent = 70.0, anchorSocPercent = 100.0, anchorKm = 0.0,
+                distanceDrivenKm = 25.0, liveAvgSpeedKmh = 100.0,
+                destBufferSoc = 0.20,
+            )!!
+        }
+        val slow = projected(50.0).stops.single()
+        val fast = projected(150.0).stops.single()
+        assertEquals(fast.arrivalSoc, slow.arrivalSoc, 1e-12)
+        assertEquals(fast.targetSoc, slow.targetSoc, 1e-12)
+        assertTrue("slow=${slow.chargeMinutes} fast=${fast.chargeMinutes}", slow.chargeMinutes > fast.chargeMinutes)
     }
 }
