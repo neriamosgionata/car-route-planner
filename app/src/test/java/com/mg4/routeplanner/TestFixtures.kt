@@ -9,6 +9,7 @@ import com.mg4.routeplanner.obd.ObdState
 import com.mg4.routeplanner.route.ChargingStop
 import com.mg4.routeplanner.route.ChargerFinder
 import com.mg4.routeplanner.route.ElevationFetcher
+import com.mg4.routeplanner.route.LocalChargerLookup
 import com.mg4.routeplanner.route.PlanResult
 import com.mg4.routeplanner.route.RouteFetcher
 import com.mg4.routeplanner.route.RoutePoint
@@ -119,6 +120,9 @@ class FakeChargerFinder(
 ) : ChargerFinder {
     var calls = 0
 
+    /** set to simulate blank key / 429 / network failure on every call */
+    var failWith: Exception? = null
+
     override suspend fun nearby(
         lat: Double,
         lon: Double,
@@ -128,11 +132,47 @@ class FakeChargerFinder(
         fastOnly: Boolean,
     ): OcmClient.NearbyResult {
         calls++
+        failWith?.let { throw it }
         return if (calls <= maxCalls) {
             OcmClient.NearbyResult(chargers, chargers.size)
         } else {
             OcmClient.NearbyResult(emptyList(), 0)
         }
+    }
+}
+
+/**
+ * Local charger lookup fake backing the cached-sourcing composite. Deliberately
+ * ignores radius and limit: the composite must bound and qualify the rows.
+ */
+class FakeLocalChargerLookup(
+    initial: List<OcmClient.Charger> = emptyList(),
+) : LocalChargerLookup {
+    val stored = initial.toMutableList()
+    var calls = 0
+        private set
+    var lastLimit = -1
+        private set
+
+    /** mirrors the store's upsert-by-id merge */
+    fun merge(chargers: List<OcmClient.Charger>) {
+        for (c in chargers) {
+            stored.removeAll { it.id == c.id }
+            stored.add(c)
+        }
+    }
+
+    override suspend fun findNear(
+        lat: Double,
+        lon: Double,
+        radiusKm: Double,
+        minPowerKw: Double,
+        limit: Int,
+        fastOnly: Boolean,
+    ): List<OcmClient.Charger> {
+        calls++
+        lastLimit = limit
+        return stored.toList()
     }
 }
 

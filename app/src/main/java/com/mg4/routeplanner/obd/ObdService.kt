@@ -13,11 +13,10 @@ import android.os.IBinder
 import androidx.core.content.ContextCompat
 import com.mg4.routeplanner.RouteState
 import com.mg4.routeplanner.data.CalibrationStore
-import com.mg4.routeplanner.data.EnvStore
+import com.mg4.routeplanner.data.ChargerSourcing
 import com.mg4.routeplanner.data.VehicleRegistry
 import com.mg4.routeplanner.data.net.ElevationClient
 import com.mg4.routeplanner.data.net.NetClient
-import com.mg4.routeplanner.data.net.OcmClient
 import com.mg4.routeplanner.data.net.OsrmClient
 import com.mg4.routeplanner.data.net.WeatherClient
 import com.mg4.routeplanner.route.LiveProjection
@@ -409,7 +408,7 @@ class ObdService : Service() {
                     osrm = OsrmClient(net),
                     elevation = ElevationClient(net),
                     weatherClient = WeatherClient(net),
-                    ocm = OcmClient(net, EnvStore.get(EnvStore.KEY_OCM_API_KEY)),
+                    ocm = ChargerSourcing.create(this@ObdService, net),
                 )
                 planner.setLiveConsumptionFactor(factor)
                 planner.setBatteryTempC(ObdState.livePackTempC())

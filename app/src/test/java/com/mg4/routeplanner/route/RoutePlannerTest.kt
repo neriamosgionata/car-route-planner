@@ -3,6 +3,7 @@ package com.mg4.routeplanner.route
 import com.mg4.routeplanner.FakeCalibration
 import com.mg4.routeplanner.FakeChargerFinder
 import com.mg4.routeplanner.FakeElevationFetcher
+import com.mg4.routeplanner.FakeLocalChargerLookup
 import com.mg4.routeplanner.FakeRouteFetcher
 import com.mg4.routeplanner.ProductionCalibration
 import com.mg4.routeplanner.data.Calibration
@@ -24,6 +25,7 @@ class RoutePlannerTest {
         chargers: List<com.mg4.routeplanner.data.net.OcmClient.Charger> = emptyList(),
         finderMaxCalls: Int = Int.MAX_VALUE,
         calibration: Calibration = FakeCalibration(),
+        finder: ChargerFinder = FakeChargerFinder(chargers, finderMaxCalls),
     ): Pair<RoutePlanner, FakeRouteFetcher> {
         val p = RoutePlanner(
             vehicle = vehicle,
@@ -31,7 +33,7 @@ class RoutePlannerTest {
             osrm = routes,
             elevation = elevation,
             weatherClient = com.mg4.routeplanner.FakeWeatherFetcher(),
-            ocm = FakeChargerFinder(chargers, finderMaxCalls),
+            ocm = finder,
         )
         return p to routes
     }
@@ -206,6 +208,51 @@ class RoutePlannerTest {
         val lowestPct = lowest!!.groupValues[1].toInt()
         assertTrue("lowest=$lowestPct message=$message", lowestPct in 0..15)
         assertTrue("stages=$stages", stages.any { it.contains("Widening charger search to 40 km…") })
+    }
+
+    @Test
+    fun `cached sourcing plans without any remote OCM call`() = runTest {
+        // a charger at every decimated sample point: every probe area is a cache
+        // hit, so the remote OCM source must never be touched
+        val cached = (0..24).map { i ->
+            testCharger(id = (i + 1).toLong(), name = "C$i", latitude = 47.0 + i * (4.047 / 24), longitude = 8.0)
+        }
+        val local = FakeLocalChargerLookup(cached)
+        val remote = FakeChargerFinder(emptyList()).apply {
+            failWith = IllegalStateException("Open Charge Map API key missing.")
+        }
+        val finder = com.mg4.routeplanner.data.CachedChargerFinder(
+            local = local,
+            remote = remote,
+            merge = { local.merge(it) },
+        )
+        val (p, _) = planner(finder = finder)
+
+        val plan = p.planSimple(47.0, 51.047)
+
+        assertTrue("stops=${plan.stops}", plan.stops.isNotEmpty())
+        assertEquals(0, remote.calls)
+        assertEquals(0, finder.remoteCalls)
+        assertTrue("localHits=${finder.localHits}", finder.localHits > 0)
+    }
+
+    @Test
+    fun `empty cache plus unavailable OCM fails with the cache-OCM message`() = runTest {
+        val local = FakeLocalChargerLookup(emptyList())
+        val remote = FakeChargerFinder(emptyList()).apply {
+            failWith = IllegalStateException("Open Charge Map API key missing.")
+        }
+        val finder = com.mg4.routeplanner.data.CachedChargerFinder(local = local, remote = remote)
+        val (p, _) = planner(finder = finder)
+
+        val error = runCatching { p.planSimple(47.0, 51.047) }.exceptionOrNull()
+        assertTrue("expected IllegalStateException, got $error", error is IllegalStateException)
+        val message = error?.message ?: ""
+        assertTrue("message=$message", message.contains("cache", ignoreCase = true))
+        assertTrue("message=$message", message.contains("Config"))
+        assertTrue("message=$message", message.contains("Open Charge Map"))
+        assertTrue("message=$message", !message.contains("No reachable fast charger"))
+        assertTrue("remote must have been tried", remote.calls > 0)
     }
 
     @Test

@@ -177,9 +177,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                     osrm = OsrmClient(net),
                     elevation = ElevationClient(net),
                     weatherClient = WeatherClient(net),
-                    ocm = OcmClient(net, com.mg4.routeplanner.data.EnvStore.get(
-                        com.mg4.routeplanner.data.EnvStore.KEY_OCM_API_KEY
-                    )),
+                    ocm = com.mg4.routeplanner.data.ChargerSourcing.create(getApplication(), net),
                 )
                 planner.onProgress = { stage ->
                     _state.value = _state.value.copy(progress = stage)

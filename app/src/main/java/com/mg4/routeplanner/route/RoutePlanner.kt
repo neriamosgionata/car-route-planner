@@ -509,14 +509,7 @@ class RoutePlanner(
 
         val session = PlannerSession(endLat, endLon)
         val finalSim = session.planLeg(firstLeg, startSoc.coerceIn(0.0, 1.0), depth = 0)
-            ?: throw IllegalStateException(
-                "No reachable fast charger (CCS 50+ kW) found. Searched the whole route " +
-                    "(probing ahead down to your ${"%.0f".format(currentChargerArrival * 100)}% charger-arrival minimum, " +
-                    "widening to 40 km) " +
-                    "and re-charged longer at earlier stops " +
-                    "(${"%.0f".format(max(0.0, session.minSocSeen) * 100)}% was the lowest the battery got). " +
-                    "Start with a higher SoC or pick a route near a motorway corridor."
-            )
+            ?: throw noChargerFailure(session.minSocSeen)
 
         val geometry = encodePolyline(session.allPoints.map { it.latitude to it.longitude })
         val totalMin = (session.state.driveSec + session.stops.sumOf { it.chargeMinutes * 60 }) / 60.0
@@ -711,6 +704,35 @@ class RoutePlanner(
 
     private suspend fun simulate(route: OsrmRouteLike, startSoc: Double): SimResult =
         simulateProfile(legProfile(route), startSoc, usableKwh, thresholdSoc)
+
+    /**
+     * Failure when no charging stop could be committed. A sourcing failure
+     * (empty cache plus unavailable/unconfigured OCM) reads differently from a
+     * genuinely unreachable route (R12).
+     */
+    private fun noChargerFailure(minSocSeen: Double): IllegalStateException {
+        val sourceCause = when (ocm.sourcingOutcome) {
+            ChargerSourcingOutcome.CACHE_EMPTY ->
+                "the local charger cache is empty along this route and Open Charge Map returned no chargers either"
+            ChargerSourcingOutcome.OCM_UNAVAILABLE ->
+                "the local charger cache is empty along this route and Open Charge Map is not configured or unreachable"
+            else -> null
+        }
+        if (sourceCause != null) {
+            return IllegalStateException(
+                "No chargers available: $sourceCause. " +
+                    "Cache chargers from the Config tab (or set an OCM API key) and try again."
+            )
+        }
+        return IllegalStateException(
+            "No reachable fast charger (CCS 50+ kW) found. Searched the whole route " +
+                "(probing ahead down to your ${"%.0f".format(currentChargerArrival * 100)}% charger-arrival minimum, " +
+                "widening to 40 km) " +
+                "and re-charged longer at earlier stops " +
+                "(${"%.0f".format(max(0.0, minSocSeen) * 100)}% was the lowest the battery got). " +
+                "Start with a higher SoC or pick a route near a motorway corridor."
+        )
+    }
 
     private data class WeatherSample(val tempC: Double, val headwindKmh: Double)
 }
