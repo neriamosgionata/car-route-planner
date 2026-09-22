@@ -27,7 +27,12 @@ class OsrmClient(
 /**
  * Open-Meteo elevation (free, no key).
  */
-class ElevationClient(private val net: NetClient) {
+class ElevationClient(
+    private val net: NetClient,
+    baseUrl: String = "https://api.open-meteo.com",
+) {
+
+    private val base = baseUrl.trimEnd('/')
 
     /** number of 429/5xx retries with backoff before giving up */
     private val maxRetries = 2
@@ -40,7 +45,7 @@ class ElevationClient(private val net: NetClient) {
                 try {
                     val lats = chunk.joinToString(",") { it.first.toString() }
                     val lons = chunk.joinToString(",") { it.second.toString() }
-                    val url = "https://api.open-meteo.com/v1/elevation?latitude=$lats&longitude=$lons"
+                    val url = "$base/v1/elevation?latitude=$lats&longitude=$lons"
                     val resp = net.getJson(url, ElevationResponse.serializer())
                     if (resp.error) throw IllegalStateException("Elevation error: ${resp.reason}")
                     out.addAll(resp.elevation)
@@ -62,10 +67,15 @@ class ElevationClient(private val net: NetClient) {
 /**
  * Open-Meteo current weather (free, no key).
  */
-class WeatherClient(private val net: NetClient) {
+class WeatherClient(
+    private val net: NetClient,
+    baseUrl: String = "https://api.open-meteo.com",
+) {
+
+    private val base = baseUrl.trimEnd('/')
 
     suspend fun current(lat: Double, lon: Double): WeatherResponse {
-        val url = "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+        val url = "$base/v1/forecast?latitude=$lat&longitude=$lon" +
             "&current=temperature_2m,wind_speed_10m&forecast_days=1"
         return net.getJson(url, WeatherResponse.serializer())
     }
