@@ -1,0 +1,170 @@
+package com.mg4.routeplanner.route
+
+import com.mg4.routeplanner.data.GeoTools
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RoutePlannerMathTest {
+
+    private fun profile(energyAt: DoubleArray, avgSpeedKmh: Double = 90.0): LegProfile {
+        val n = energyAt.size
+        val samples = (0 until n).map { LegSample(47.0 + it * 0.004, 8.0, 400.0) }
+        val cumKmAt = DoubleArray(n) { it * 0.4 }
+        return LegProfile(samples, energyAt, DoubleArray(n), DoubleArray(n), cumKmAt, avgSpeedKmh)
+    }
+
+    // --- decimation ---
+
+    @Test
+    fun `decimation preserves the endpoints`() {
+        val coords = (0..50).map { 47.0 + it * 0.001 to 8.0 + it * 0.001 }
+        val out = decimate(coords, stepMeters = 400.0)
+        assertEquals(coords.first(), out.first())
+        assertEquals(coords.last(), out.last())
+        assertTrue(out.size < coords.size)
+    }
+
+    @Test
+    fun `decimation emits one sample per accumulated step`() {
+        val coords = (0..50).map { 47.0 + it * 0.001 to 8.0 } // ~111 m per step
+        val out = decimate(coords, stepMeters = 400.0)
+        // the accumulator measures from the last emitted sample, so the cadence
+        // quantizes to ~333 m segments on this input (pinned)
+        assertEquals(18, out.size)
+        for (i in 1 until out.size - 1) {
+            val d = GeoTools.distanceKm(out[i - 1].first, out[i - 1].second, out[i].first, out[i].second)
+            assertTrue("segment $i is ${d * 1000} m", d * 1000.0 >= 400.0 * 0.8)
+            assertTrue("segment $i is ${d * 1000} m", d * 1000.0 <= 400.0 * 2.0)
+        }
+    }
+
+    @Test
+    fun `decimation of a route shorter than one step keeps both points`() {
+        val a = 47.0 to 8.0
+        val b = 47.0005 to 8.0 // ~55 m
+        assertEquals(listOf(a, b), decimate(listOf(a, b), stepMeters = 400.0))
+    }
+
+    @Test
+    fun `decimation tolerates duplicate coordinates`() {
+        val a = 47.0 to 8.0
+        val b = 47.001 to 8.0
+        val out = decimate(listOf(a, a, b), stepMeters = 400.0)
+        assertEquals(a, out.first())
+        assertEquals(b, out.last())
+    }
+
+    // --- polyline encoding ---
+
+    @Test
+    fun `polyline encoding round-trips through the decoder`() {
+        val coords = listOf(47.0 to 8.0, 47.123456 to 8.654321, -33.9 to 151.2)
+        val decoded = GeoTools.decodePolyline(encodePolyline(coords))
+        assertEquals(coords.size, decoded.size)
+        for (i in coords.indices) {
+            assertEquals(coords[i].first, decoded[i].first, 1e-5)
+            assertEquals(coords[i].second, decoded[i].second, 1e-5)
+        }
+    }
+
+    @Test
+    fun `polyline encoding of an empty list is empty`() {
+        assertEquals("", encodePolyline(emptyList()))
+    }
+
+    // --- charge target ladder ---
+
+    @Test
+    fun `charge target ladder adds ten percent`() {
+        assertEquals(0.6, nextTargetAbove(0.5, maxCharge = 0.8)!!, 1e-12)
+    }
+
+    @Test
+    fun `charge target ladder clamps an overshoot to the cap`() {
+        assertEquals(0.8, nextTargetAbove(0.75, maxCharge = 0.8)!!, 1e-12)
+        assertEquals(0.8, nextTargetAbove(0.78, maxCharge = 0.8)!!, 1e-12)
+    }
+
+    @Test
+    fun `charge target ladder returns null at or above the cap`() {
+        assertNull(nextTargetAbove(0.8, maxCharge = 0.8))
+        assertNull(nextTargetAbove(0.799, maxCharge = 0.8))
+        assertNull(nextTargetAbove(0.9, maxCharge = 0.8))
+    }
+
+    // --- drain simulation ---
+
+    @Test
+    fun `drain simulation diverts at the first threshold crossing not the lowest point`() {
+        val sim = simulateProfile(
+            profile(energyAt = doubleArrayOf(0.0, 1.0, 1.2, 2.0)),
+            startSoc = 1.0,
+            usableKwh = 10.0,
+            thresholdSoc = 0.9,
+        )
+        // first sample at/below 0.9 is index 1; the lowest SoC is at index 3
+        assertEquals(1, sim.lowIndex)
+        assertEquals(0.8, sim.lowSoc, 1e-12)
+        assertEquals(0.8, sim.arrivalSoc, 1e-12)
+    }
+
+    @Test
+    fun `drain simulation without a crossing reports the lowest sample`() {
+        val sim = simulateProfile(
+            profile(energyAt = doubleArrayOf(0.0, 1.0, 1.2, 2.0)),
+            startSoc = 1.0,
+            usableKwh = 10.0,
+            thresholdSoc = 0.5,
+        )
+        assertEquals(3, sim.lowIndex)
+        assertEquals(0.8, sim.lowSoc, 1e-12)
+    }
+
+    @Test
+    fun `drain simulation scales energy by usable battery capacity`() {
+        val sim = simulateProfile(
+            profile(energyAt = doubleArrayOf(0.0, 1.0, 1.2, 2.0)),
+            startSoc = 1.0,
+            usableKwh = 20.0,
+            thresholdSoc = 0.5,
+        )
+        assertEquals(0.9, sim.arrivalSoc, 1e-12)
+        assertEquals(0.95, sim.socAt[1], 1e-12)
+        assertEquals(0.94, sim.socAt[2], 1e-12)
+    }
+
+    // --- geometry append ---
+
+    @Test
+    fun `appendSamples skips a duplicated joint point`() {
+        val target = mutableListOf(RoutePoint(47.0, 8.0, 400.0, 0.0, 1.0))
+        val samples = listOf(
+            LegSample(47.0, 8.0, 400.0),
+            LegSample(47.1, 8.1, 410.0),
+        )
+        val appended = appendSamples(
+            target, samples,
+            socAt = doubleArrayOf(1.0, 0.9),
+            cumKmAt = doubleArrayOf(0.0, 12.0),
+            offsetKm = 0.0,
+        )
+        assertEquals(1, appended)
+        assertEquals(2, target.size)
+        assertEquals(0.9, target.last().soc, 1e-12)
+    }
+
+    @Test
+    fun `truncate shortens a list and ignores a no-op size`() {
+        val list = mutableListOf(
+            RoutePoint(47.0, 8.0, 0.0, 0.0, 1.0),
+            RoutePoint(47.1, 8.0, 0.0, 1.0, 0.9),
+            RoutePoint(47.2, 8.0, 0.0, 2.0, 0.8),
+        )
+        truncate(list, 5)
+        assertEquals(3, list.size)
+        truncate(list, 2)
+        assertEquals(2, list.size)
+    }
+}
