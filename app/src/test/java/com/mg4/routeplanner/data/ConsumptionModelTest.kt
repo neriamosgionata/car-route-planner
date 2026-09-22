@@ -105,4 +105,62 @@ class ConsumptionModelTest {
         val warm = model().apply { batteryTempOverrideC = 10.0 }
         assertEquals(model().chargePowerKw(0.5), warm.chargePowerKw(0.5), 1e-9)
     }
+
+    @Test
+    fun `zero speed with positive distance divides by zero`() {
+        // pinned behavior: the traction term divides by speed, so the result is +Infinity
+        val result = model().energyKwh(10.0, 0.0, 0.0, 0.0, 20.0, 0.0)
+        assertTrue(result.isInfinite())
+        assertTrue(result > 0.0)
+    }
+
+    @Test
+    fun `freezing ambient raises consumption above the 20 C reference`() {
+        val mild = energy(model())
+        val freezing = model().energyKwh(100.0, 90.0, 0.0, 0.0, -10.0, 0.0)
+        assertTrue(freezing > mild)
+    }
+
+    @Test
+    fun `accessory load follows the HVAC and battery-thermal branches`() {
+        // tractionKw at standstill is the pure accessory load: baseAux + HVAC + battery thermal
+        assertEquals(3.1, model().tractionKw(0.0, 5.0), 1e-9)   // HVAC full + heater full
+        assertEquals(1.9, model().tractionKw(0.0, 12.0), 1e-9)  // HVAC 60% + heater half
+        assertEquals(0.6, model().tractionKw(0.0, 20.0), 1e-9)  // comfort band
+        assertEquals(1.9, model().tractionKw(0.0, 30.0), 1e-9)  // hot day: HVAC full, no heater
+    }
+
+    @Test
+    fun `charge time handles degenerate and out-of-domain ranges`() {
+        assertEquals(0.0, model().chargeTimeMinutes(0.0, 0.0), 1e-12)
+        assertEquals(0.0, model().chargeTimeMinutes(0.8, 0.5), 1e-12)
+        val full = model().chargeTimeMinutes(0.0, 1.0)
+        assertTrue(full.isFinite())
+        assertTrue(full > 0.0)
+        // values above 1 are outside the defined domain but are not clamped: the flat tail keeps charging
+        val over = model().chargeTimeMinutes(0.0, 1.2)
+        assertTrue(over.isFinite())
+        assertTrue(over > full)
+    }
+
+    @Test
+    fun `charge power clamps outside the curve`() {
+        assertEquals(130.0, model().chargePowerKw(0.0), 1e-9)
+        assertEquals(130.0, model().chargePowerKw(0.05), 1e-9)
+        assertEquals(15.0, model().chargePowerKw(1.0), 1e-9)
+        assertEquals(15.0, model().chargePowerKw(1.4), 1e-9)
+    }
+
+    @Test
+    fun `flat-90 reference stays in the physical band and scales with the vehicle`() {
+        val refs = VehicleRegistry.profiles.associate { it.id to modelFor(it).referenceKwhPer100km() }
+        for ((id, ref) in refs) {
+            assertTrue("$id reference out of band: $ref", ref in 11.0..17.0)
+        }
+        assertTrue(refs.getValue("mg4-xpower") > refs.getValue("mg4-64"))
+        assertTrue(refs.getValue("mg4-64") > refs.getValue("mg4-51"))
+    }
+
+    private fun modelFor(v: com.mg4.routeplanner.data.VehicleProfile) =
+        ConsumptionModel(v, FakeCalibration())
 }

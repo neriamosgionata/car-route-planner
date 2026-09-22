@@ -26,8 +26,6 @@ class CalibrationStore(context: Context) : Calibration {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("calibration", Context.MODE_PRIVATE)
 
-    private val alpha = 0.05
-
     companion object {
         /** baseline "my typical consumption" (kWh/100 km) when the user set nothing */
         const val DEFAULT_TYPICAL_KWH_PER_100KM = 15.5
@@ -59,10 +57,7 @@ class CalibrationStore(context: Context) : Calibration {
      * bias_new = bias * (1 - alpha) + alpha * (actual / predicted)
      */
     fun observe(vehicleId: String, predictedKwh: Double, actualKwh: Double) {
-        if (predictedKwh <= 0.0 || actualKwh <= 0.0) return
-        val ratio = (actualKwh / predictedKwh).coerceIn(0.6, 1.6)
-        val current = bias(vehicleId)
-        val updated = (current * (1.0 - alpha) + alpha * ratio).coerceIn(0.7, 1.5)
+        val updated = nextCalibrationBias(bias(vehicleId), predictedKwh, actualKwh) ?: return
         prefs.edit().putFloat("bias_$vehicleId", updated.toFloat()).apply()
     }
 
