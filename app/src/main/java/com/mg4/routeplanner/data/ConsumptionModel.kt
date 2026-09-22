@@ -9,11 +9,17 @@ import kotlin.math.min
  */
 class ConsumptionModel(
     private val vehicle: VehicleProfile,
-    private val calibration: CalibrationStore,
+    private val calibration: Calibration,
 ) {
 
     private val rho = 1.225
     private val g = 9.81
+
+    companion object {
+        /** cold-pack DC derate: this factor at 0 °C, rising per °C to 1.0 at 10 °C */
+        const val CHARGE_DERATE_MIN = 0.55
+        const val CHARGE_DERATE_PER_C = 0.045
+    }
 
     /**
      * kW draw at flat road, given true airspeed (km/h) and temperature.
@@ -28,20 +34,32 @@ class ConsumptionModel(
 
     /** accessory + HVAC + battery thermal load, kW */
     private fun accessoryKw(tempC: Double): Double {
-        var load = vehicle.baseAuxKw
-        load += when {
-            tempC < 10.0 -> vehicle.hvacKw + vehicle.batteryHeatingKw
-            tempC < 16.0 -> vehicle.hvacKw * 0.6 + vehicle.batteryHeatingKw * 0.5
-            tempC > 28.0 -> vehicle.hvacKw
-            else -> 0.2
-        }
-        return load
+        // cabin HVAC follows ambient temperature; the battery thermal load
+        // follows the live pack temperature when OBD provides it
+        val packC = batteryTempOverrideC ?: tempC
+        return vehicle.baseAuxKw + hvacKw(tempC) + batteryThermalKw(packC)
+    }
+
+    /** cabin HVAC load from ambient temperature, kW */
+    private fun hvacKw(tempC: Double): Double = when {
+        tempC < 10.0 -> vehicle.hvacKw
+        tempC < 16.0 -> vehicle.hvacKw * 0.6
+        tempC > 28.0 -> vehicle.hvacKw
+        else -> 0.2
+    }
+
+    /** battery heater load from pack temperature, kW */
+    private fun batteryThermalKw(packC: Double): Double = when {
+        packC < 10.0 -> vehicle.batteryHeatingKw
+        packC < 16.0 -> vehicle.batteryHeatingKw * 0.5
+        else -> 0.0
     }
 
     /** multiplier > 1 when battery is cold (reduced efficiency) */
     private fun coldBatteryFactor(tempC: Double): Double {
-        if (tempC >= 15.0) return 1.0
-        return 1.0 + (15.0 - tempC) * 0.005
+        val t = batteryTempOverrideC ?: tempC
+        if (t >= 15.0) return 1.0
+        return 1.0 + (15.0 - t) * 0.005
     }
 
     /**
@@ -50,6 +68,15 @@ class ConsumptionModel(
      */
     @Volatile
     var biasOverride: Double = 1.0
+
+    /**
+     * Live HV pack temperature (°C) from OBD. When set it replaces the ambient
+     * temperature for the battery thermal load and the cold-efficiency derate
+     * (a warm pack on a cold day draws far less than the weather implies);
+     * cabin HVAC always follows ambient.
+     */
+    @Volatile
+    var batteryTempOverrideC: Double? = null
 
     /**
      * The model's own flat-90 km/h prediction, kWh/100 km. The user's
@@ -96,7 +123,10 @@ class ConsumptionModel(
         } else {
             1.0
         }
-        return raw * typicalFactor * calibration.bias(vehicle.id) * biasOverride
+        // the learned bias and the live OBD factor compound; cap the product so
+        // a double correction can't push the model past the physical envelope
+        val combinedBias = (calibration.bias(vehicle.id) * biasOverride).coerceIn(0.6, 1.6)
+        return raw * typicalFactor * combinedBias
     }
 
     /** DC charge time in minutes between two SoC fractions (0..1). */
@@ -112,8 +142,21 @@ class ConsumptionModel(
         return minutes
     }
 
-    /** DC charge power kW at given SoC fraction (piecewise-linear curve). */
+    /**
+     * DC charge power kW at given SoC fraction (piecewise-linear curve).
+     * When a live pack temperature is available, a cold-pack derate applies:
+     * roughly 0.55x at 0 °C rising to full power at 10 °C (approximate, to be
+     * refined against real MG4 charging logs).
+     */
     fun chargePowerKw(soc: Double): Double {
+        val base = baseChargePowerKw(soc)
+        val packC = batteryTempOverrideC ?: return base
+        val tempFactor = (CHARGE_DERATE_MIN + CHARGE_DERATE_PER_C * packC)
+            .coerceIn(CHARGE_DERATE_MIN, 1.0)
+        return base * tempFactor
+    }
+
+    private fun baseChargePowerKw(soc: Double): Double {
         val curve = vehicle.chargeCurve
         val s = soc.coerceIn(0.0, 1.0)
         if (s <= curve.first().first) return curve.first().second

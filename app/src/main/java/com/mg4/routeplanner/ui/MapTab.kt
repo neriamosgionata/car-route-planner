@@ -650,13 +650,18 @@ fun MapTab(vm: PlanViewModel) {
         val peekTopPx = (mapView.height - 84 * dm.density).toInt()
         val sheetTopPx = maxOf(sheetState.requireOffset().toInt(), peekTopPx)
             .coerceIn(0, mapView.height)
-        val target = computeFitCamera(context, topUiPx, sheetTopPx, mapView.width, mapView.height, listOf(sLat to sLon, eLat to eLon)) ?: return@LaunchedEffect
+        val fit = computeFitCamera(dm.density.toDouble(), topUiPx, sheetTopPx, mapView.width, mapView.height, listOf(sLat to sLon, eLat to eLon)) ?: return@LaunchedEffect
         // NOTE: on the test A34 (MapLibre 11.13.5) a programmatic camera move
         // can leave the RENDER desynced (~0.3 zoom lower, pins/line not
         // painted) even though cameraPosition is correct — a device bug that
         // also affects the post-plan fit. Everything below is correct; the
         // frame renders fully on other devices.
-        map.setCameraPosition(target)
+        map.setCameraPosition(
+            CameraPosition.Builder()
+                .target(LatLng(fit.latitude, fit.longitude))
+                .zoom(fit.zoom)
+                .build(),
+        )
         setRouteLine(
             map,
             listOf(
@@ -1771,26 +1776,6 @@ private fun placeChargerFeatures(map: MapLibreMap, features: List<Feature>) {
     source.setGeoJson(FeatureCollection.fromFeatures(features))
 }
 
-/** cluster cell size in km for a zoom: finer cells as you zoom in */
-private fun clusterCellKm(zoom: Double): Double = when {
-    zoom < 5 -> 200.0
-    zoom < 6 -> 130.0
-    zoom < 7 -> 85.0
-    zoom < 8 -> 55.0
-    zoom < 9 -> 34.0
-    zoom < 10 -> 20.0
-    zoom < 11 -> 12.0
-    zoom < 12 -> 7.0
-    zoom < 13 -> 4.0
-    else -> 2.2
-}
-
-private fun clusterLabel(n: Int): String = when {
-    n >= 100000 -> "%.0fM".format(n / 1_000_000.0)
-    n >= 1000 -> "%.1fk".format(n / 1000.0)
-    else -> "$n"
-}
-
 private fun pinFeature(c: com.mg4.routeplanner.data.net.OcmClient.Charger): Feature =
     Feature.fromGeometry(Point.fromLngLat(c.longitude, c.latitude))
         .apply {
@@ -1875,8 +1860,6 @@ private fun placeCircle(map: MapLibreMap, sourceId: String, lat: Double, lon: Do
     source.setGeoJson(FeatureCollection.fromFeatures(listOf(Feature.fromGeometry(Point.fromLngLat(lon, lat)))))
 }
 
-data class CarPosition(val latitude: Double, val longitude: Double, val bearing: Double)
-
 private fun placeCar(map: MapLibreMap, pos: CarPosition) {
     val source = map.style?.getSourceAs<GeoJsonSource>(SRC_CAR) ?: return
     source.setGeoJson(
@@ -1892,44 +1875,6 @@ private fun placeCar(map: MapLibreMap, pos: CarPosition) {
 private fun hideCar(map: MapLibreMap) {
     val source = map.style?.getSourceAs<GeoJsonSource>(SRC_CAR) ?: return
     source.setGeoJson(FeatureCollection.fromFeatures(listOf()))
-}
-
-/**
- * Car position on the route at driven km: binary search the route points by
- * cumulativeKm, interpolate, bearing from the segment heading.
- */
-private fun carPositionAtKm(plan: PlanResult, km: Double): CarPosition? {
-    val pts = plan.points
-    if (pts.size < 2) return null
-    val d = km.coerceIn(0.0, pts.last().cumulativeKm)
-    var lo = 0
-    var hi = pts.size - 1
-    while (lo + 1 < hi) {
-        val mid = (lo + hi) / 2
-        if (pts[mid].cumulativeKm <= d) lo = mid else hi = mid
-    }
-    val a = pts[lo]
-    val b = pts[hi]
-    val segKm = (b.cumulativeKm - a.cumulativeKm).coerceAtLeast(1e-9)
-    val t = ((d - a.cumulativeKm) / segKm).coerceIn(0.0, 1.0)
-    // zero-length segment (duplicate points): pick the next distinct one for the heading
-    var bi = hi
-    while (bi < pts.size - 1 && pts[bi].latitude == pts[bi - 1].latitude && pts[bi].longitude == pts[bi - 1].longitude) {
-        bi++
-    }
-    return CarPosition(
-        latitude = a.latitude + (b.latitude - a.latitude) * t,
-        longitude = a.longitude + (b.longitude - a.longitude) * t,
-        bearing = bearingDeg(pts[bi - 1].latitude, pts[bi - 1].longitude, pts[bi].latitude, pts[bi].longitude),
-    )
-}
-
-private fun bearingDeg(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
-    val dLon = Math.toRadians(lon2 - lon1)
-    val y = Math.sin(dLon) * Math.cos(Math.toRadians(lat2))
-    val x = Math.cos(Math.toRadians(lat1)) * Math.sin(Math.toRadians(lat2)) -
-        Math.sin(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2)) * Math.cos(dLon)
-    return (Math.toDegrees(Math.atan2(y, x)) + 360.0) % 360.0
 }
 
 /** satnav-style car arrow pointing up (bearing 0 = north; rotated via icon-rotate) */
@@ -2015,102 +1960,21 @@ private fun fitRouteCamera(
     mapWidthPx: Int,
     mapHeightPx: Int,
 ) {
-    val target = computeFitCamera(
-        context, topUiPx, sheetTopPx, mapWidthPx, mapHeightPx,
+    val fit = computeFitCamera(
+        context.resources.displayMetrics.density.toDouble(),
+        topUiPx, sheetTopPx, mapWidthPx, mapHeightPx,
         plan.points.map { it.latitude to it.longitude },
     ) ?: return
     // setCameraPosition (not animateCamera): the no-duration flyTo lands
     // ~0.6 zoom short of the target on this device even though cameraPosition
     // reports it, so the fitted trail ends up smaller/lower than the band.
     // The synchronous setter renders exactly.
-    map.setCameraPosition(target)
-}
-
-/** web-mercator y for a latitude in degrees */
-private fun mercY(latDeg: Double): Double =
-    Math.log(Math.tan(Math.PI / 4.0 + Math.toRadians(latDeg) / 2.0))
-
-/** inverse of [mercY] */
-private fun invMercY(merc: Double): Double =
-    Math.toDegrees(2.0 * Math.atan(Math.exp(merc)) - Math.PI / 2.0)
-
-/**
- * Camera that fits the given (lat, lon) points into the VISIBLE band — between
- * the bottom of the top UI ([topUiPx]) and the top of the sheet ([sheetTopPx]),
- * with a pixel margin for the pin graphics. Everything is in MAP-VIEW-LOCAL
- * coordinates (the band values come from the scaffold layout, which shares its
- * origin with the map view; the camera target renders at `mapHeightPx / 2`).
- *
- * The old versions mixed screen-space references (`dm.heightPixels / 2`,
- * `getLocationOnScreen`) with the local band and padded the span by a factor
- * instead of a real margin — the trail landed shifted out of the band and got
- * cut off by the search bar / sheet. This uses an exact mercator offset and an
- * explicit margin.
- */
-private fun computeFitCamera(
-    context: android.content.Context,
-    topUiPx: Int,
-    sheetTopPx: Int,
-    mapWidthPx: Int,
-    mapHeightPx: Int,
-    pts: List<Pair<Double, Double>>,
-): CameraPosition? {
-    if (pts.size < 2) return null
-    var minLat = Double.MAX_VALUE
-    var maxLat = -Double.MAX_VALUE
-    var minLon = Double.MAX_VALUE
-    var maxLon = -Double.MAX_VALUE
-    for ((lat, lon) in pts) {
-        if (lat < minLat) minLat = lat
-        if (lat > maxLat) maxLat = lat
-        if (lon < minLon) minLon = lon
-        if (lon > maxLon) maxLon = lon
-    }
-    val density = context.resources.displayMetrics.density
-    // MapLibre renders the world at `512 * 2^zoom` LOGICAL px, scaled by the
-    // pixel ratio (density) to device px — but the band sizes below are device
-    // px. Omitting this factor made every fit log2(density) ≈ 1.49 zoom units
-    // too zoomed in (2.8× on the A34/density 450), so the trail overflowed the
-    // band and the pins went off-screen. Verified against the rendered map:
-    // Zurich↔Genova anchors measured 92,180 px of world at zoom 6.0; the
-    // formula gives 512·2^6·2.8125 = 92,160.
-    val pixelRatio = density
-    // margin on every side: room for the start/dest pin graphics + breathing
-    // room. Proportional to the visible band (12%) so it scales with screen
-    // size, clamped to a sane pixel range.
-    val visibleH = (sheetTopPx - topUiPx).toFloat().coerceAtLeast(240f)
-    val marginPx = (0.12f * visibleH).coerceIn(28f * density, 96f * density)
-    val bandTop = topUiPx + marginPx
-    val bandBottom = (sheetTopPx - marginPx)
-        .coerceAtMost(mapHeightPx - marginPx)
-    val bandH = (bandBottom - bandTop).coerceAtLeast(120f)
-    val bandW = (mapWidthPx - 2f * marginPx).coerceAtLeast(120f)
-    // zoom so the bbox fits the band: mercator for the vertical span (the
-    // linear px/° formula overflows by 1/cos(φ) at high latitudes), linear
-    // in longitude for the horizontal
-    val mercSpan = (mercY(maxLat) - mercY(minLat)).coerceAtLeast(1e-6)
-    val lonSpan = (maxLon - minLon).coerceAtLeast(1e-6)
-    val zoomV = Math.log(bandH * 2.0 * Math.PI / (512.0 * pixelRatio * mercSpan)) / Math.log(2.0)
-    val zoomH = Math.log(bandW * 360.0 / (512.0 * pixelRatio * lonSpan)) / Math.log(2.0)
-    val zoom = minOf(zoomV, zoomH, 15.0).coerceAtLeast(2.5)
-    // center the bbox in the band: the camera target renders at the map view's
-    // center, so shift it by the mercator equivalent of (bandCenter - mapCenter)
-    val worldSize = 512.0 * Math.pow(2.0, zoom) * pixelRatio
-    val bboxCenterLat = (minLat + maxLat) / 2.0
-    val bandCenterY = (bandTop + bandBottom) / 2.0
-    val mapCenterY = mapHeightPx / 2.0
-    val targetMerc = mercY(bboxCenterLat) + (bandCenterY - mapCenterY) * 2.0 * Math.PI / worldSize
-    val targetLat = invMercY(targetMerc)
-    val targetLon = (minLon + maxLon) / 2.0
-    android.util.Log.d(
-        "Fit",
-        "zoom=$zoom bandTop=$bandTop bandBottom=$bandBottom mapH=$mapHeightPx " +
-            "bbox=${minLat}..${maxLat}/${minLon}..${maxLon} target=$targetLat,$targetLon"
+    map.setCameraPosition(
+        CameraPosition.Builder()
+            .target(LatLng(fit.latitude, fit.longitude))
+            .zoom(fit.zoom)
+            .build(),
     )
-    return CameraPosition.Builder()
-        .target(LatLng(targetLat, targetLon))
-        .zoom(zoom)
-        .build()
 }
 
 /**

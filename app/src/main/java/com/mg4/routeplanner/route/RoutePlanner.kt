@@ -1,13 +1,10 @@
 package com.mg4.routeplanner.route
 
-import com.mg4.routeplanner.data.CalibrationStore
+import com.mg4.routeplanner.data.Calibration
 import com.mg4.routeplanner.data.ConsumptionModel
 import com.mg4.routeplanner.data.GeoTools
 import com.mg4.routeplanner.data.VehicleProfile
-import com.mg4.routeplanner.data.net.ElevationClient
 import com.mg4.routeplanner.data.net.OcmClient
-import com.mg4.routeplanner.data.net.OsrmClient
-import com.mg4.routeplanner.data.net.WeatherClient
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -77,11 +74,11 @@ data class PlanResult(
  */
 class RoutePlanner(
     private val vehicle: VehicleProfile,
-    private val calibration: CalibrationStore,
-    private val osrm: OsrmClient,
-    private val elevation: ElevationClient,
-    private val weatherClient: WeatherClient,
-    private val ocm: OcmClient,
+    private val calibration: Calibration,
+    private val osrm: RouteFetcher,
+    private val elevation: ElevationFetcher,
+    private val weatherClient: WeatherFetcher,
+    private val ocm: ChargerFinder,
 ) {
 
     private val model = ConsumptionModel(vehicle, calibration)
@@ -97,29 +94,13 @@ class RoutePlanner(
         model.biasOverride = f.coerceIn(0.6, 1.6)
     }
 
-    private data class Sample(val lat: Double, val lon: Double, val elev: Double)
-
     /**
-     * SoC-independent leg data. Simulating a leg costs network calls
-     * (elevation); caching by geometry turns repeated evaluation
-     * (per charger x charge target) into arithmetic.
+     * Live HV pack temperature (°C) from OBD: replaces the ambient temperature
+     * for the battery thermal load and cold-efficiency derate. null = weather.
      */
-    private data class LegProfile(
-        val samples: List<Sample>,
-        val energyAt: DoubleArray,
-        val gainAt: DoubleArray,
-        val lossAt: DoubleArray,
-        val cumKmAt: DoubleArray,
-        val avgSpeedKmh: Double,
-    )
-
-    private data class SimResult(
-        val profile: LegProfile,
-        val socAt: DoubleArray,
-        val arrivalSoc: Double,
-        val lowSoc: Double,
-        val lowIndex: Int,
-    )
+    fun setBatteryTempC(t: Double?) {
+        model.batteryTempOverrideC = t
+    }
 
     private val profileCache = HashMap<String, LegProfile>()
     private val flatProfileCache = HashMap<String, LegProfile>()
@@ -258,7 +239,7 @@ class RoutePlanner(
                             break
                         }
                         is CommitOutcome.DeeperFailed -> {
-                            val raised = nextTargetAbove(target)
+                            val raised = nextTargetAbove(target, currentMaxCharge)
                             if (raised != null) {
                                 report("No route ahead — charging longer at this stop…")
                                 target = raised
@@ -337,7 +318,7 @@ class RoutePlanner(
             // geometry is touched so a dead winner can be re-picked cleanly
             report("Verifying detour on real terrain…")
             val realLegA = legProfile(chosen.legA)
-            val simAReal = simulateProfile(realLegA, chosen.departureSoc)
+            val simAReal = simulateProfile(realLegA, chosen.departureSoc, usableKwh, thresholdSoc)
             if (simAReal.arrivalSoc < 0.02) {
                 restoreState(frame)
                 return CommitOutcome.WinnerUnreachable
@@ -556,46 +537,6 @@ class RoutePlanner(
         )
     }
 
-    private fun appendSamples(
-        target: MutableList<RoutePoint>,
-        samples: List<Sample>,
-        socAt: DoubleArray,
-        cumKmAt: DoubleArray,
-        offsetKm: Double,
-    ): Int {
-        var appended = 0
-        for (i in samples.indices) {
-            if (i == 0 && target.isNotEmpty()) {
-                val last = target.last()
-                if (abs(last.latitude - samples[i].lat) < 1e-7 &&
-                    abs(last.longitude - samples[i].lon) < 1e-7
-                ) continue
-            }
-            target.add(
-                RoutePoint(
-                    latitude = samples[i].lat,
-                    longitude = samples[i].lon,
-                    elevationM = samples[i].elev,
-                    cumulativeKm = offsetKm + cumKmAt[i],
-                    soc = socAt[i],
-                )
-            )
-            appended++
-        }
-        return appended
-    }
-
-    private fun truncate(list: MutableList<RoutePoint>, newSize: Int) {
-        if (list.size > newSize) list.subList(newSize, list.size).clear()
-    }
-
-    /** backtracking: charge LONGER at the same stop (+10% steps up to the cap) */
-    private fun nextTargetAbove(current: Double): Double? {
-        if (current >= currentMaxCharge - 0.001) return null
-        val next = current + 0.10
-        return if (next <= currentMaxCharge + 0.001) next else currentMaxCharge
-    }
-
     /** real onward route to the destination, cached per start/end */
     private suspend fun onwardLeg(charger: OcmClient.Charger, endLat: Double, endLon: Double): OsrmRouteLike =
         cachedRoute(charger.latitude, charger.longitude, endLat, endLon)
@@ -608,7 +549,7 @@ class RoutePlanner(
             throw IllegalStateException("Route too short or could not be resolved.")
         }
         val samples = decimate(coords, stepMeters = 400.0)
-            .map { (lat, lon) -> Sample(lat, lon, 0.0) }
+            .map { (lat, lon) -> LegSample(lat, lon, 0.0) }
         val totalKm = route.distanceM / 1000.0
         val avgSpeed = if (route.durationSec > 0) totalKm / (route.durationSec / 3600.0) else 90.0
         val n = samples.size
@@ -656,7 +597,7 @@ class RoutePlanner(
         return try {
             val dep = sim.profile.samples[probe.departureIndex]
             val legA = cachedRoute(dep.lat, dep.lon, probe.charger.latitude, probe.charger.longitude)
-            val simA = simulateProfile(flatProfile(legA), probe.departureSoc)
+            val simA = simulateProfile(flatProfile(legA), probe.departureSoc, usableKwh, thresholdSoc)
             if (simA.arrivalSoc < 0.02) {
                 android.util.Log.d(
                     "Planner",
@@ -738,7 +679,7 @@ class RoutePlanner(
             // service down / rate-limited: plan on flat terrain rather than fail
             List(samplesRaw.size) { 0.0 }
         }
-        val samples = samplesRaw.mapIndexed { i, (lat, lon) -> Sample(lat, lon, elevations[i]) }
+        val samples = samplesRaw.mapIndexed { i, (lat, lon) -> LegSample(lat, lon, elevations[i]) }
         val totalKm = route.distanceM / 1000.0
         val avgSpeed = if (route.durationSec > 0) totalKm / (route.durationSec / 3600.0) else 90.0
 
@@ -768,80 +709,8 @@ class RoutePlanner(
         return profile
     }
 
-    /** pure SoC math over a cached profile */
-    private fun simulateProfile(profile: LegProfile, startSoc: Double): SimResult {
-        val n = profile.samples.size
-        val socAt = DoubleArray(n)
-        var lowSoc = startSoc
-        var lowIndex = 0
-        socAt[0] = startSoc
-        for (i in 1 until n) {
-            val soc = startSoc - profile.energyAt[i] / usableKwh
-            socAt[i] = soc
-            if (soc < lowSoc) {
-                lowSoc = soc
-                lowIndex = i
-            }
-        }
-        // diversion point: FIRST sample at/below the charge threshold, so we
-        // still have range to reach a charger. Fall back to the lowest point.
-        val thresholdIndex = (0 until n).firstOrNull { socAt[it] <= thresholdSoc } ?: lowIndex
-        return SimResult(
-            profile = profile,
-            socAt = socAt,
-            arrivalSoc = socAt.last(),
-            lowSoc = lowSoc,
-            lowIndex = thresholdIndex,
-        )
-    }
-
     private suspend fun simulate(route: OsrmRouteLike, startSoc: Double): SimResult =
-        simulateProfile(legProfile(route), startSoc)
-
-    private fun decimate(coords: List<Pair<Double, Double>>, stepMeters: Double): List<Pair<Double, Double>> {
-        val out = mutableListOf(coords.first())
-        var last = coords.first()
-        var acc = 0.0
-        for (i in 1 until coords.size) {
-            val c = coords[i]
-            acc += GeoTools.distanceKm(last.first, last.second, c.first, c.second) * 1000.0
-            if (acc >= stepMeters) {
-                out.add(c)
-                last = c
-                acc = 0.0
-            }
-        }
-        if (out.last() != coords.last()) out.add(coords.last())
-        return out
-    }
-
-    private fun encodePolyline(coords: List<Pair<Double, Double>>, precision: Int = 6): String {
-        val factor = if (precision == 6) 1e6 else 1e5
-        val sb = StringBuilder()
-        var prevLat = 0L
-        var prevLon = 0L
-        for ((lat, lon) in coords) {
-            val lat5 = (lat * factor).toLong()
-            val lon5 = (lon * factor).toLong()
-            sb.append(encodeValue(lat5 - prevLat))
-            sb.append(encodeValue(lon5 - prevLon))
-            prevLat = lat5
-            prevLon = lon5
-        }
-        return sb.toString()
-    }
-
-    private fun encodeValue(v: Long): String {
-        var value = if (v < 0) (v shl 1).inv() else v shl 1
-        val sb = StringBuilder()
-        while (value >= 0x20) {
-            val b = ((value and 0x1f) + 0x20 + 63).toInt()
-            sb.append(b.toChar())
-            value = value shr 5
-        }
-        sb.append((value + 63).toInt().toChar())
-        return sb.toString()
-    }
+        simulateProfile(legProfile(route), startSoc, usableKwh, thresholdSoc)
 
     private data class WeatherSample(val tempC: Double, val headwindKmh: Double)
 }

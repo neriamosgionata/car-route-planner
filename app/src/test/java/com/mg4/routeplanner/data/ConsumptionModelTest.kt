@@ -1,0 +1,178 @@
+package com.mg4.routeplanner.data
+
+import com.mg4.routeplanner.FakeCalibration
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ConsumptionModelTest {
+
+    private val vehicle = VehicleRegistry.byId("mg4-64")
+
+    private fun model(bias: Double = 1.0, typical: Double? = null) =
+        ConsumptionModel(vehicle, FakeCalibration(bias, typical))
+
+    private fun energy(m: ConsumptionModel, distanceKm: Double = 100.0, speed: Double = 90.0) =
+        m.energyKwh(distanceKm, speed, 0.0, 0.0, 20.0, 0.0)
+
+    @Test
+    fun `neutral calibration matches the raw physics`() {
+        assertEquals(energy(model()), energy(model(bias = 1.0)), 1e-12)
+        assertEquals(energy(model()) * 1.5, energy(model(bias = 1.5)), 1e-9)
+    }
+
+    @Test
+    fun `learned bias and live factor are capped when combined`() {
+        val raw = energy(model())
+        // 1.5 x 1.6 would compound to 2.4 without the combined cap
+        val high = model(bias = 1.5)
+        high.biasOverride = 1.6
+        assertEquals(raw * 1.6, energy(high), 1e-9)
+        // 0.5 x 0.5 would compound to 0.25
+        val low = model(bias = 0.5)
+        low.biasOverride = 0.5
+        assertEquals(raw * 0.6, energy(low), 1e-9)
+    }
+
+    @Test
+    fun `typical consumption target scales the model`() {
+        val ref = model().referenceKwhPer100km()
+        val scaled = model(typical = ref * 1.2)
+        assertEquals(energy(model()) * 1.2, energy(scaled), 1e-6)
+    }
+
+    @Test
+    fun `typical target is clamped to the physical envelope`() {
+        val ref = model().referenceKwhPer100km()
+        val high = model(typical = ref * 5.0)
+        assertEquals(energy(model()) * 1.6, energy(high), 1e-6)
+        val low = model(typical = ref * 0.1)
+        assertEquals(energy(model()) * 0.6, energy(low), 1e-6)
+    }
+
+    @Test
+    fun `pack temperature override equal to ambient changes nothing`() {
+        val m = model()
+        val withOverride = model().apply { batteryTempOverrideC = 20.0 }
+        assertEquals(energy(m), energy(withOverride), 1e-9)
+    }
+
+    @Test
+    fun `warm pack lowers consumption in freezing weather`() {
+        // neutral flat-90 energy at 20 C = vehicle part + 0.6 kW accessory
+        val ref = model().referenceKwhPer100km()
+        val vehiclePart = ref - 0.6 * (100.0 / 90.0)
+        val coldAmbient = model().energyKwh(100.0, 90.0, 0.0, 0.0, 0.0, 0.0)
+        val warmPack = model().apply { batteryTempOverrideC = 20.0 }
+            .energyKwh(100.0, 90.0, 0.0, 0.0, 0.0, 0.0)
+        assertTrue(warmPack < coldAmbient)
+        // ambient still 0 C (HVAC 1.5 kW), pack warm: no heater, no derate
+        val expected = vehiclePart + 1.9 * (100.0 / 90.0)
+        assertEquals(expected, warmPack, 1e-6)
+    }
+
+    @Test
+    fun `cold pack raises consumption even in mild weather`() {
+        val ref = model().referenceKwhPer100km()
+        val vehiclePart = ref - 0.6 * (100.0 / 90.0)
+        val mild = energy(model())
+        val coldPack = model().apply { batteryTempOverrideC = 0.0 }.let { energy(it) }
+        assertTrue(coldPack > mild)
+        // ambient still 20 C (HVAC 0.2 kW), pack at 0 C: heater 1.2 kW + 1.075 derate
+        val expected = (vehiclePart + 1.8 * (100.0 / 90.0)) * 1.075
+        assertEquals(expected, coldPack, 1e-6)
+    }
+
+    @Test
+    fun `cold pack derates DC charge power`() {
+        val mild = model()
+        val warm = model().apply { batteryTempOverrideC = 20.0 }
+        val cold = model().apply { batteryTempOverrideC = 0.0 }
+        assertEquals(mild.chargePowerKw(0.5), warm.chargePowerKw(0.5), 1e-9)
+        assertEquals(
+            mild.chargePowerKw(0.5) * ConsumptionModel.CHARGE_DERATE_MIN,
+            cold.chargePowerKw(0.5),
+            1e-9,
+        )
+        // charge time scales inversely with the derate
+        assertEquals(
+            mild.chargeTimeMinutes(0.2, 0.8) / ConsumptionModel.CHARGE_DERATE_MIN,
+            cold.chargeTimeMinutes(0.2, 0.8),
+            1e-6,
+        )
+    }
+
+    @Test
+    fun `pack temperature override equal to a cold ambient changes nothing`() {
+        val ambient = model().energyKwh(100.0, 90.0, 0.0, 0.0, 0.0, 0.0)
+        val override = model().apply { batteryTempOverrideC = 0.0 }
+            .energyKwh(100.0, 90.0, 0.0, 0.0, 0.0, 0.0)
+        assertEquals(ambient, override, 1e-12)
+    }
+
+    @Test
+    fun `charge derate never boosts power above the curve`() {
+        val hot = model().apply { batteryTempOverrideC = 40.0 }
+        assertEquals(model().chargePowerKw(0.5), hot.chargePowerKw(0.5), 1e-9)
+        val warm = model().apply { batteryTempOverrideC = 10.0 }
+        assertEquals(model().chargePowerKw(0.5), warm.chargePowerKw(0.5), 1e-9)
+    }
+
+    @Test
+    fun `zero speed with positive distance divides by zero`() {
+        // pinned behavior: the traction term divides by speed, so the result is +Infinity
+        val result = model().energyKwh(10.0, 0.0, 0.0, 0.0, 20.0, 0.0)
+        assertTrue(result.isInfinite())
+        assertTrue(result > 0.0)
+    }
+
+    @Test
+    fun `freezing ambient raises consumption above the 20 C reference`() {
+        val mild = energy(model())
+        val freezing = model().energyKwh(100.0, 90.0, 0.0, 0.0, -10.0, 0.0)
+        assertTrue(freezing > mild)
+    }
+
+    @Test
+    fun `accessory load follows the HVAC and battery-thermal branches`() {
+        // tractionKw at standstill is the pure accessory load: baseAux + HVAC + battery thermal
+        assertEquals(3.1, model().tractionKw(0.0, 5.0), 1e-9)   // HVAC full + heater full
+        assertEquals(1.9, model().tractionKw(0.0, 12.0), 1e-9)  // HVAC 60% + heater half
+        assertEquals(0.6, model().tractionKw(0.0, 20.0), 1e-9)  // comfort band
+        assertEquals(1.9, model().tractionKw(0.0, 30.0), 1e-9)  // hot day: HVAC full, no heater
+    }
+
+    @Test
+    fun `charge time handles degenerate and out-of-domain ranges`() {
+        assertEquals(0.0, model().chargeTimeMinutes(0.0, 0.0), 1e-12)
+        assertEquals(0.0, model().chargeTimeMinutes(0.8, 0.5), 1e-12)
+        val full = model().chargeTimeMinutes(0.0, 1.0)
+        assertTrue(full.isFinite())
+        assertTrue(full > 0.0)
+        // values above 1 are outside the defined domain but are not clamped: the flat tail keeps charging
+        val over = model().chargeTimeMinutes(0.0, 1.2)
+        assertTrue(over.isFinite())
+        assertTrue(over > full)
+    }
+
+    @Test
+    fun `charge power clamps outside the curve`() {
+        assertEquals(130.0, model().chargePowerKw(0.0), 1e-9)
+        assertEquals(130.0, model().chargePowerKw(0.05), 1e-9)
+        assertEquals(15.0, model().chargePowerKw(1.0), 1e-9)
+        assertEquals(15.0, model().chargePowerKw(1.4), 1e-9)
+    }
+
+    @Test
+    fun `flat-90 reference stays in the physical band and scales with the vehicle`() {
+        val refs = VehicleRegistry.profiles.associate { it.id to modelFor(it).referenceKwhPer100km() }
+        for ((id, ref) in refs) {
+            assertTrue("$id reference out of band: $ref", ref in 11.0..17.0)
+        }
+        assertTrue(refs.getValue("mg4-xpower") > refs.getValue("mg4-64"))
+        assertTrue(refs.getValue("mg4-64") > refs.getValue("mg4-51"))
+    }
+
+    private fun modelFor(v: com.mg4.routeplanner.data.VehicleProfile) =
+        ConsumptionModel(v, FakeCalibration())
+}

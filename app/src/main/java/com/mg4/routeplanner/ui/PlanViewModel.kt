@@ -184,6 +184,10 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                 planner.onProgress = { stage ->
                     _state.value = _state.value.copy(progress = stage)
                 }
+                // while navigating, a phone re-plan must use the same live
+                // consumption factor / pack temperature as a background re-plan
+                planner.setLiveConsumptionFactor(currentLiveFactor() ?: 1.0)
+                planner.setBatteryTempC(com.mg4.routeplanner.obd.ObdState.livePackTempC())
                 val result = withContext(Dispatchers.IO) {
                     planner.plan(
                         startLat, startLon, endLat, endLon, startSoc.toDouble(),
@@ -224,5 +228,23 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         // API keys are configured via the Config tab (EnvStore), no code changes needed.
+    }
+
+    /**
+     * Live OBD consumption factor of the active trip, or null when not
+     * navigating / no usable OBD data. Used to seed a phone-triggered re-plan.
+     */
+    private fun currentLiveFactor(): Double? {
+        if (!RouteState.navigating) return null
+        val plan = RouteState.plan ?: return null
+        val anchor = com.mg4.routeplanner.obd.ObdState.tripStartSoc.value ?: return null
+        val soc = com.mg4.routeplanner.obd.ObdState.readings.value.soc ?: return null
+        return com.mg4.routeplanner.route.LiveProjection.liveFactor(
+            plan, anchor,
+            com.mg4.routeplanner.obd.ObdState.tripAnchorKm,
+            com.mg4.routeplanner.obd.ObdState.tripKmDriven,
+            soc,
+            com.mg4.routeplanner.obd.ObdState.socHistorySnapshot(),
+        )
     }
 }

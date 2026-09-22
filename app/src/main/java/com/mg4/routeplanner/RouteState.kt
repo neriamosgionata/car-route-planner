@@ -7,23 +7,29 @@ import com.mg4.routeplanner.route.PlanResult
  * (both run in the same process).
  */
 object RouteState {
+    /** Production defaults, single-sourced so tests can pin behavior without restating literals. */
+    const val DEFAULT_VEHICLE_ID: String = "mg4-xpower"
+    const val DEFAULT_MAX_CHARGE_SOC: Double = 0.80
+    const val DEFAULT_ARRIVAL_BUFFER_SOC: Double = 0.10
+    const val DEFAULT_CHARGER_ARRIVAL_SOC: Double = 0.15
+
     @Volatile
     var plan: PlanResult? = null
 
     @Volatile
-    var vehicleId: String = "mg4-xpower"
+    var vehicleId: String = DEFAULT_VEHICLE_ID
 
     @Volatile
     var navigating: Boolean = false
 
     /** charging settings of the active plan (used by background re-plans) */
     @Volatile
-    var maxChargeSoc: Double = 0.80
+    var maxChargeSoc: Double = DEFAULT_MAX_CHARGE_SOC
 
     @Volatile
-    var arrivalBufferSoc: Double = 0.10
+    var arrivalBufferSoc: Double = DEFAULT_ARRIVAL_BUFFER_SOC
 
     /** min SoC the car should arrive at a charging stop with */
     @Volatile
-    var chargerArrivalSoc: Double = 0.15
+    var chargerArrivalSoc: Double = DEFAULT_CHARGER_ARRIVAL_SOC
 }

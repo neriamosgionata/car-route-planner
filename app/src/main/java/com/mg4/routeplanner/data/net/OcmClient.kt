@@ -12,7 +12,7 @@ class OcmClient(
     baseUrl: String = com.mg4.routeplanner.data.EnvStore.get(
         com.mg4.routeplanner.data.EnvStore.KEY_OCM_BASE_URL
     ),
-) {
+) : com.mg4.routeplanner.route.ChargerFinder {
     private val base = baseUrl.trimEnd('/')
 
     data class Charger(
@@ -36,13 +36,13 @@ class OcmClient(
         val rawCount: Int,
     )
 
-    suspend fun nearby(
+    override suspend fun nearby(
         lat: Double,
         lon: Double,
         radiusKm: Double,
-        minPowerKw: Double = 50.0,
-        limit: Int = 100,
-        fastOnly: Boolean = true,
+        minPowerKw: Double,
+        limit: Int,
+        fastOnly: Boolean,
     ): NearbyResult {
         if (apiKey.isBlank()) {
             throw IllegalStateException("Open Charge Map API key missing. Register one at openchargemap.org and set it in the app's Config tab.")
