@@ -4,6 +4,7 @@ import com.mg4.routeplanner.FakeCalibration
 import com.mg4.routeplanner.FakeChargerFinder
 import com.mg4.routeplanner.FakeElevationFetcher
 import com.mg4.routeplanner.FakeLocalChargerLookup
+import com.mg4.routeplanner.FakeMatrixFetcher
 import com.mg4.routeplanner.FakeRouteFetcher
 import com.mg4.routeplanner.ProductionCalibration
 import com.mg4.routeplanner.data.Calibration
@@ -12,11 +13,16 @@ import com.mg4.routeplanner.data.GeoTools
 import com.mg4.routeplanner.data.VehicleProfile
 import com.mg4.routeplanner.data.VehicleRegistry
 import com.mg4.routeplanner.testCharger
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
+import kotlin.math.abs
 
 class RoutePlannerTest {
 
@@ -31,6 +37,7 @@ class RoutePlannerTest {
         finder: ChargerFinder = FakeChargerFinder(chargers, finderMaxCalls),
         vehicleProfile: VehicleProfile = vehicle,
         weather: com.mg4.routeplanner.FakeWeatherFetcher = com.mg4.routeplanner.FakeWeatherFetcher(),
+        matrix: MatrixFetcher? = null,
     ): Pair<RoutePlanner, FakeRouteFetcher> {
         val p = RoutePlanner(
             vehicle = vehicleProfile,
@@ -39,6 +46,7 @@ class RoutePlannerTest {
             elevation = elevation,
             weatherClient = weather,
             ocm = finder,
+            matrix = matrix,
         )
         return p to routes
     }
@@ -189,12 +197,15 @@ class RoutePlannerTest {
         }
         val c1 = testCharger(id = 1, name = "C1", latitude = 50.82, longitude = 8.02)
         val c2 = testCharger(id = 2, name = "C2", latitude = 50.78, longitude = 8.4)
-        val (p, _) = planner(elevation = elevation, chargers = listOf(c1, c2))
+        val (p, routes) = planner(elevation = elevation, chargers = listOf(c1, c2))
         val stages = mutableListOf<String>()
         p.onProgress = { stages += it }
         val plan = p.planSimple(47.0, 51.047)
         assertEquals("stops=${plan.stops}", 50.78, plan.stops.single().latitude, 1e-9)
         assertTrue("stages=$stages", stages.any { it.contains("unreachable") })
+        // the re-pick resumed the batch cursor: c1's legA was never re-evaluated
+        // (initial + c1 + c2 shortlist + c2's committed onward leg)
+        assertEquals("calls=${routes.calls}", 4, routes.calls.size)
     }
 
     @Test
@@ -241,6 +252,192 @@ class RoutePlannerTest {
         p.planSimple(47.0, 51.047)
         // start->destination, departure->charger, charger->destination
         assertEquals(3, routes.calls.size)
+    }
+
+    @Test
+    fun `a pool larger than the old cap commits the candidate with the best real arrival`() = runTest {
+        // six 350 kW decoys well off the corridor: the old power-sorted
+        // `.take(6)` cut dropped the on-route winner entirely. Distinct
+        // longitudes keep the geometry-keyed route cache from collapsing them.
+        val decoys = (1..6).map { i ->
+            testCharger(id = i.toLong(), name = "D$i", latitude = 49.0, longitude = 8.6 + i * 0.001, powerKw = 350.0)
+        }
+        val winner = testCharger(id = 7, name = "Winner", latitude = 49.0, longitude = 8.0, powerKw = 150.0)
+        val (p, _) = planner(chargers = decoys + winner)
+
+        val plan = p.planSimple(47.0, 51.047)
+
+        assertEquals("stops=${plan.stops}", 1, plan.stops.size)
+        assertEquals("Winner", plan.stops.single().name)
+    }
+
+    @Test
+    fun `top-ranked candidates that fail real routing fall through to the next batch`() = runTest {
+        // the table ranks the decoys first (short fake duration) but their legA
+        // route is unavailable: stage 2 must continue down the pool to the winner
+        val decoys = (1..6).map { i ->
+            testCharger(id = i.toLong(), name = "D$i", latitude = 49.0, longitude = 8.6, powerKw = 350.0)
+        }
+        val winner = testCharger(id = 7, name = "Winner", latitude = 49.0, longitude = 8.0, powerKw = 150.0)
+        val matrix = FakeMatrixFetcher().apply {
+            override = { _, _, _, toLon -> if (abs(toLon - 8.6) < 0.01) 100.0 to 10.0 else null }
+        }
+        val routes = FakeRouteFetcher().apply {
+            failWhen = { _, _, _, toLon -> abs(toLon - 8.6) < 0.01 }
+        }
+        val (p, _) = planner(routes = routes, chargers = decoys + winner, matrix = matrix)
+
+        val plan = p.planSimple(47.0, 51.047)
+
+        assertEquals(1, matrix.calls.size)
+        assertEquals("stops=${plan.stops}", 1, plan.stops.size)
+        assertEquals("Winner", plan.stops.single().name)
+    }
+
+    @Test
+    fun `all candidates failing real routing fail the leg within the evaluation budget`() = runTest {
+        val routes = FakeRouteFetcher().apply {
+            failWhen = { fromLat, fromLon, _, _ -> fromLat != 47.0 || fromLon != 8.0 }
+        }
+        val chargers = (1..40).map { i ->
+            testCharger(id = i.toLong(), name = "C$i", latitude = 47.1 + i * 0.05, longitude = 8.0)
+        }
+        val (p, _) = planner(routes = routes, chargers = chargers)
+
+        val error = runCatching { p.planSimple(47.0, 51.047) }.exceptionOrNull()
+
+        assertTrue("expected IllegalStateException, got $error", error is IllegalStateException)
+        assertTrue("message=${error?.message}", error?.message?.contains("No reachable fast charger") == true)
+        // the leg gives up after the stage-2 budget instead of trying the whole pool
+        assertEquals(1 + STAGE2_MAX_EVALUATIONS, routes.calls.size)
+    }
+
+    @Test
+    fun `an unreachable candidate is dropped in the rank stage without a route fetch`() = runTest {
+        // the far charger is 900+ km off the corridor: its optimistic straight-line
+        // estimate is unreachable, so stage 2 must never fetch a route for it
+        val far = testCharger(id = 1, name = "Far", latitude = 47.0, longitude = 20.0)
+        val near = testCharger(id = 2, name = "Near", latitude = 49.0, longitude = 8.0)
+        val (p, routes) = planner(chargers = listOf(far, near))
+
+        val plan = p.planSimple(47.0, 51.047)
+
+        assertEquals("Near", plan.stops.single().name)
+        assertTrue(
+            "far route fetched: ${routes.calls}",
+            routes.calls.none { it.endsWith("47.0000,20.0000") },
+        )
+    }
+
+    @Test
+    fun `a small pool skips the table and keeps the three-route-call shape`() = runTest {
+        val matrix = FakeMatrixFetcher()
+        val (p, routes) = planner(
+            chargers = listOf(testCharger(id = 1, latitude = 49.0, longitude = 8.0)),
+            matrix = matrix,
+        )
+
+        val plan = p.planSimple(47.0, 51.047)
+
+        assertEquals(1, plan.stops.size)
+        // start->destination, departure->charger, charger->destination
+        assertEquals(3, routes.calls.size)
+        assertEquals(0, matrix.calls.size)
+    }
+
+    @Test
+    fun `a large pool ranks through one table call and stops after the first batch`() = runTest {
+        // feasible chargers (legB within one charge) plus early chargers whose
+        // exact target exceeds the cap: after the first all-feasible batch the
+        // stop rule sees an estimated-infeasible candidate and ends the leg
+        val feasible = (1..3).map { i ->
+            testCharger(id = i.toLong(), name = "F$i", latitude = 49.0, longitude = 8.0 + i * 0.001)
+        }
+        val infeasible = (4..6).map { i ->
+            testCharger(id = i.toLong(), name = "E$i", latitude = 47.2, longitude = 8.0)
+        }
+        val matrix = FakeMatrixFetcher()
+        val (p, routes) = planner(chargers = feasible + infeasible, matrix = matrix)
+
+        val plan = p.planSimple(47.0, 51.047)
+
+        assertEquals("stops=${plan.stops}", 1, plan.stops.size)
+        assertEquals(1, matrix.calls.size)
+        val call = matrix.calls.single()
+        assertEquals(51.047 to 8.0, call.destinations.last())
+        assertTrue(
+            "coords=${call.sources.size + call.destinations.size}",
+            call.sources.size + call.destinations.size <= MatrixFetcher.MAX_COORDINATES,
+        )
+        // first batch evaluated (3 shortlist routes), then the stop rule fired
+        assertEquals(1 + STAGE2_BATCH_SIZE + 1, routes.calls.size)
+    }
+
+    @Test
+    fun `a table failure keeps the stage-1 ranking and still plans`() = runTest {
+        val chargers = (1..6).map { i ->
+            testCharger(
+                id = i.toLong(),
+                name = "C$i",
+                latitude = if (i <= 3) 49.0 else 47.2,
+                longitude = 8.0 + (i % 3) * 0.001,
+            )
+        }
+        val matrix = FakeMatrixFetcher().apply {
+            failWith = IllegalStateException("table unavailable")
+        }
+        val (p, _) = planner(chargers = chargers, matrix = matrix)
+
+        val plan = p.planSimple(47.0, 51.047)
+
+        assertTrue("stops=${plan.stops}", plan.stops.isNotEmpty())
+        assertEquals(1, matrix.calls.size)
+    }
+
+    @Test
+    fun `the seed set respects the table coordinate cap`() = runTest {
+        // 50 on-route candidates exceed the stage-1 seed cap; the table request
+        // must stay within the OSRM 100-coordinate limit by construction
+        val chargers = (1..50).map { i ->
+            testCharger(id = i.toLong(), name = "C$i", latitude = 47.05 + i * 0.04, longitude = 8.0)
+        }
+        val matrix = FakeMatrixFetcher()
+        val (p, _) = planner(chargers = chargers, matrix = matrix)
+
+        val plan = p.planSimple(47.0, 51.047)
+
+        assertTrue("stops=${plan.stops}", plan.stops.isNotEmpty())
+        val call = matrix.calls.single()
+        assertTrue(
+            "coords=${call.sources.size + call.destinations.size}",
+            call.sources.size + call.destinations.size <= MatrixFetcher.MAX_COORDINATES,
+        )
+        assertTrue(
+            "seeds=${call.destinations.size - 1}",
+            call.destinations.size - 1 <= STAGE1_SEED_CAP,
+        )
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `cancellation between batches stops the plan promptly`() = runTest {
+        val chargers = (1..8).map { i ->
+            testCharger(id = i.toLong(), name = "C$i", latitude = 49.0, longitude = 8.0 + i * 0.001)
+        }
+        var job: Job? = null
+        val routes = FakeRouteFetcher().apply {
+            onCall = { n -> if (n == 2) job?.cancel() }
+        }
+        val (p, _) = planner(routes = routes, chargers = chargers)
+        var result: PlanResult? = null
+
+        job = launch { result = p.planSimple(47.0, 51.047) }
+        advanceUntilIdle()
+
+        // the first batch completed, the next batch never started
+        assertEquals("calls=${routes.calls}", 1 + STAGE2_BATCH_SIZE, routes.calls.size)
+        assertTrue("job not cancelled", job?.isCancelled == true)
+        assertNull(result)
     }
 
     @Test

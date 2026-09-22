@@ -10,6 +10,8 @@ import com.mg4.routeplanner.route.ChargingStop
 import com.mg4.routeplanner.route.ChargerFinder
 import com.mg4.routeplanner.route.ElevationFetcher
 import com.mg4.routeplanner.route.LocalChargerLookup
+import com.mg4.routeplanner.route.MatrixFetcher
+import com.mg4.routeplanner.route.OsrmMatrix
 import com.mg4.routeplanner.route.PlanResult
 import com.mg4.routeplanner.route.RouteFetcher
 import com.mg4.routeplanner.route.RoutePoint
@@ -87,8 +89,16 @@ class FakeRouteFetcher(
     /** every route returned, in fetch order (lets tests rebuild the profile) */
     val routes = mutableListOf<OsrmRoute>()
 
+    /** routes matching this predicate throw — the stage-2 failure fixture */
+    var failWhen: ((Double, Double, Double, Double) -> Boolean)? = null
+
+    /** invoked with the 1-based call number after each call is recorded */
+    var onCall: ((Int) -> Unit)? = null
+
     override suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute {
         calls += String.format(Locale.US, "%.4f,%.4f->%.4f,%.4f", startLat, startLon, endLat, endLon)
+        onCall?.invoke(calls.size)
+        failWhen?.let { if (it(startLat, startLon, endLat, endLon)) throw IllegalStateException("route unavailable") }
         val distKm = GeoTools.distanceKm(startLat, startLon, endLat, endLon)
         val coords = (0..pointsPerLeg).map { i ->
             val t = i.toDouble() / pointsPerLeg
@@ -121,6 +131,47 @@ class FakeRouteFetcher(
         )
         routes += route
         return route
+    }
+}
+
+/**
+ * OSRM `table` fake: straight-line pairs scaled by [roadFactor] at [speedKmh],
+ * overridable per pair. Records every call so tests can pin the matrix traffic
+ * and the probe/seed/destination coordinate shape.
+ */
+class FakeMatrixFetcher(
+    private val roadFactor: Double = 1.3,
+    private val speedKmh: Double = 95.0,
+) : MatrixFetcher {
+    data class TableCall(
+        val sources: List<Pair<Double, Double>>,
+        val destinations: List<Pair<Double, Double>>,
+    )
+
+    val calls = mutableListOf<TableCall>()
+
+    /** set to simulate a table outage (the planner must fall back to stage 1) */
+    var failWith: Exception? = null
+
+    /** per-pair (distanceM, durationSec) override; null = computed default */
+    var override: ((Double, Double, Double, Double) -> Pair<Double, Double>?)? = null
+
+    override suspend fun table(
+        sources: List<Pair<Double, Double>>,
+        destinations: List<Pair<Double, Double>>,
+    ): OsrmMatrix {
+        calls += TableCall(sources, destinations)
+        failWith?.let { throw it }
+        fun pair(s: Pair<Double, Double>, d: Pair<Double, Double>): Pair<Double, Double> {
+            override?.invoke(s.first, s.second, d.first, d.second)?.let { return it }
+            val km = GeoTools.distanceKm(s.first, s.second, d.first, d.second)
+            val distM = km * roadFactor * 1000.0
+            return distM to (km * roadFactor / speedKmh * 3600.0)
+        }
+        return OsrmMatrix(
+            durationsSec = sources.map { s -> destinations.map { d -> pair(s, d).second } },
+            distancesM = sources.map { s -> destinations.map { d -> pair(s, d).first } },
+        )
     }
 }
 

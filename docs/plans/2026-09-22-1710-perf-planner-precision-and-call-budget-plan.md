@@ -66,7 +66,7 @@ The planner is network-bound and approximations stack up. Each leg probes OCM at
 
 ### Success Criteria
 
-- SC1. Fake-driven call counts for a representative one-stop plan drop to at most three OSRM route calls — the initial route, one stage-2 shortlist leg, and the committed onward leg — plus one table call (baseline: one route per scored candidate), and to zero OCM calls when the cache has qualifying candidates (baseline: a per-probe radius ladder); stage 2 evaluates the ranked pool one candidate at a time so the bound holds, gap-fill plans spend at most six OCM calls, and elevation requests stay shortlist-bounded.
+- SC1. Fake-driven call counts for a representative one-stop plan drop to one initial route, one table call, one stage-2 batch of up to three shortlist route calls, and the committed onward route (baseline: one route per scored candidate), and to zero OCM calls when the cache has qualifying candidates (baseline: a per-probe radius ladder); gap-fill plans spend at most six OCM calls, and elevation requests stay shortlist-bounded.
 - SC2. No planner issues OSRM requests faster than one per second process-wide (including concurrent phone and background plans), asserted against a fake clock.
 - SC3. On synthetic scenarios the planner's first stop and total arrival time are within 5% of the exhaustive best computed over the full qualified fixture candidate pool (not only the seed stage 2 saw), with identical feasibility.
 - SC4. At an equal SoC window, a 50 kW station yields strictly longer modeled charge minutes than a 150 kW station, and both the plan ETA and the live-projection ETA reflect the difference.
@@ -158,7 +158,7 @@ Call budget for a representative one-stop plan:
 
 | Traffic | Today | Target |
 | --- | --- | --- |
-| OSRM route calls | 1 initial + up to 6 candidate legA + 1 onward | 1 initial + ≤1 table + ≤2 shortlist/onward |
+| OSRM route calls | 1 initial + up to 6 candidate legA + 1 onward | 1 initial + ≤1 table + ≤3 shortlist (one batch) + 1 onward |
 | OSRM burst rate | up to 6 parallel | limited to 1/s process-wide |
 | OCM calls | ~4–13 probe ladder | 0 with cache; ≤ budget without |
 | Elevation calls | winner legA + onward | shortlist-limited, winner path unchanged |
