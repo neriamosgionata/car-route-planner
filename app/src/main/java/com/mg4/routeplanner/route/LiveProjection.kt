@@ -1,8 +1,9 @@
 package com.mg4.routeplanner.route
 
-import com.mg4.routeplanner.data.CalibrationStore
+import com.mg4.routeplanner.data.Calibration
 import com.mg4.routeplanner.data.ConsumptionModel
 import com.mg4.routeplanner.data.VehicleProfile
+import com.mg4.routeplanner.obd.ObdState
 
 /**
  * Live OBD projection: rewrites the REMAINING part of a plan from real car
@@ -16,9 +17,23 @@ import com.mg4.routeplanner.data.VehicleProfile
  */
 object LiveProjection {
 
+    /** recent-half of the trip weighted first: how much of the driven distance
+     *  the factor window covers (with hard min/max bounds) */
+    const val FACTOR_WINDOW_FRACTION = 0.3
+    const val FACTOR_WINDOW_MIN_KM = 5.0
+    const val FACTOR_WINDOW_MAX_KM = 25.0
+
+    /** a window shorter than this is too noisy to trust */
+    const val FACTOR_WINDOW_MIN_SPAN_KM = 5.0
+
     /**
-     * The live consumption factor (actual vs plan-predicted SoC drop) since
-     * the trip anchor, or null when there is not enough data yet.
+     * The live consumption factor (actual vs plan-predicted SoC drop).
+     *
+     * Prefers a RECENT window (last min(25, 30% of the driven distance) km,
+     * at least 5 km) so a cold pack at trip start or a motorway stint does not
+     * bias the whole remaining leg; falls back to the trip-wide factor
+     * (current trip anchor to now) when the window has too little data.
+     * Result always clamped to 0.6..1.6. Null when there is not enough data.
      */
     fun liveFactor(
         plan: PlanResult,
@@ -26,6 +41,7 @@ object LiveProjection {
         anchorKm: Double,
         distanceDrivenKm: Double,
         socPercent: Double?,
+        history: List<ObdState.SocSample> = emptyList(),
     ): Double? {
         val soc = socPercent ?: return null
         if (soc <= 0.0 || distanceDrivenKm <= 0.0) return null
@@ -34,12 +50,26 @@ object LiveProjection {
         var nowIdx = pts.indexOfLast { it.cumulativeKm <= distanceDrivenKm }
         if (nowIdx < 0) nowIdx = 0
         if (nowIdx >= pts.size - 1) return null
-        var anchorIdx = pts.indexOfLast { it.cumulativeKm <= anchorKm }
-        if (anchorIdx < 0) anchorIdx = 0
-        val actualDrop = (anchorSocPercent - soc) / 100.0
-        val predictedDrop = pts[anchorIdx].soc - pts[nowIdx].soc
-        if (actualDrop < 0.01 || predictedDrop < 0.01) return null // too early / no measurable drop
-        return (actualDrop / predictedDrop).coerceIn(0.6, 1.6)
+
+        fun factorFrom(fromKm: Double, fromSocPercent: Double): Double? {
+            var fromIdx = pts.indexOfLast { it.cumulativeKm <= fromKm }
+            if (fromIdx < 0) fromIdx = 0
+            val actualDrop = (fromSocPercent - soc) / 100.0
+            val predictedDrop = pts[fromIdx].soc - pts[nowIdx].soc
+            if (actualDrop < 0.01 || predictedDrop < 0.01) return null
+            return actualDrop / predictedDrop
+        }
+
+        val tripFactor = factorFrom(anchorKm, anchorSocPercent)
+        val drivenFromAnchor = (distanceDrivenKm - anchorKm).coerceAtLeast(0.0)
+        val windowKm = (drivenFromAnchor * FACTOR_WINDOW_FRACTION)
+            .coerceIn(FACTOR_WINDOW_MIN_KM, FACTOR_WINDOW_MAX_KM)
+        val windowStart = maxOf(distanceDrivenKm - windowKm, anchorKm)
+        val windowSample = history.firstOrNull {
+            it.km >= windowStart && distanceDrivenKm - it.km >= FACTOR_WINDOW_MIN_SPAN_KM
+        }
+        val windowFactor = windowSample?.let { factorFrom(it.km, it.socPercent) }
+        return (windowFactor ?: tripFactor)?.coerceIn(0.6, 1.6)
     }
 
     /**
@@ -52,14 +82,21 @@ object LiveProjection {
     fun project(
         plan: PlanResult,
         vehicle: VehicleProfile,
-        calibration: CalibrationStore,
+        calibration: Calibration,
         socPercent: Double?,
         anchorSocPercent: Double,
         anchorKm: Double,
         distanceDrivenKm: Double,
         liveAvgSpeedKmh: Double?,
+        destBufferSoc: Double = 0.10,
+        chargerArrivalSoc: Double = 0.15,
+        maxChargeSoc: Double = 0.80,
+        history: List<ObdState.SocSample> = emptyList(),
+        packTempC: Double? = null,
     ): PlanResult? {
-        val factor = liveFactor(plan, anchorSocPercent, anchorKm, distanceDrivenKm, socPercent) ?: return null
+        val factor = liveFactor(
+            plan, anchorSocPercent, anchorKm, distanceDrivenKm, socPercent, history,
+        ) ?: return null
         val soc = socPercent ?: return null
         val pts = plan.points
         var nowIdx = pts.indexOfLast { it.cumulativeKm <= distanceDrivenKm }
@@ -77,6 +114,7 @@ object LiveProjection {
             (soc / 100.0 + (predictedSocAt(km) - predictedNow) * factor).coerceIn(0.0, 1.0)
 
         val model = ConsumptionModel(vehicle, calibration)
+        model.batteryTempOverrideC = packTempC
         val speed = (liveAvgSpeedKmh ?: plan.avgSpeedKmh).coerceAtLeast(30.0)
         val remainingStops = plan.stops.filter { it.distanceFromStartKm > distanceDrivenKm }
         if (remainingStops.isEmpty()) {
@@ -91,10 +129,12 @@ object LiveProjection {
             )
         }
 
-        // the plan's actual charging settings (what the user set in the UI)
-        val destBuffer = com.mg4.routeplanner.RouteState.arrivalBufferSoc
-        val chargerBuffer = com.mg4.routeplanner.RouteState.chargerArrivalSoc
-        val maxTarget = com.mg4.routeplanner.RouteState.maxChargeSoc
+        // the plan's actual charging settings, passed in by the caller —
+        // reading them from global RouteState here made this untestable and
+        // racy against a concurrent UI edit
+        val destBuffer = destBufferSoc
+        val chargerBuffer = chargerArrivalSoc
+        val maxTarget = maxChargeSoc
         var projectedFinal = arrivalAt(plan.distanceKm)
         val projectedStops = mutableListOf<ChargingStop>()
         var offset = 0.0 // cumulative target bumps: raises every later arrival

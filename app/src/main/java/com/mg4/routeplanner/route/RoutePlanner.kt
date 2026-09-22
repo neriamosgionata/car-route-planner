@@ -1,6 +1,6 @@
 package com.mg4.routeplanner.route
 
-import com.mg4.routeplanner.data.CalibrationStore
+import com.mg4.routeplanner.data.Calibration
 import com.mg4.routeplanner.data.ConsumptionModel
 import com.mg4.routeplanner.data.GeoTools
 import com.mg4.routeplanner.data.VehicleProfile
@@ -77,7 +77,7 @@ data class PlanResult(
  */
 class RoutePlanner(
     private val vehicle: VehicleProfile,
-    private val calibration: CalibrationStore,
+    private val calibration: Calibration,
     private val osrm: OsrmClient,
     private val elevation: ElevationClient,
     private val weatherClient: WeatherClient,
@@ -95,6 +95,14 @@ class RoutePlanner(
      */
     fun setLiveConsumptionFactor(f: Double) {
         model.biasOverride = f.coerceIn(0.6, 1.6)
+    }
+
+    /**
+     * Live HV pack temperature (°C) from OBD: replaces the ambient temperature
+     * for the battery thermal load and cold-efficiency derate. null = weather.
+     */
+    fun setBatteryTempC(t: Double?) {
+        model.batteryTempOverrideC = t
     }
 
     private data class Sample(val lat: Double, val lon: Double, val elev: Double)

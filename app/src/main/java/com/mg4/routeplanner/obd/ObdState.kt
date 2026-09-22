@@ -27,6 +27,9 @@ object ObdState {
     /** readings older than this are stale: live data stops taking priority */
     const val LIVE_SOC_FRESH_MS = 15_000L
 
+    /** speed above which a poll tick counts as "moving" for the avg speed */
+    const val MOVING_SPEED_KMH = 3.0
+
     /**
      * Current live battery SoC as a fraction (0..1) when the OBD link is
      * connected AND the reading is fresh, else null. Callers (planner, UI)
@@ -38,6 +41,40 @@ object ObdState {
         if (System.currentTimeMillis() - r.lastUpdateMs > LIVE_SOC_FRESH_MS) return null
         return r.soc / 100.0
     }
+
+    /**
+     * Fresh live HV pack temperature (°C), or null when disconnected/stale.
+     * Feeds the model's battery thermal load and cold-efficiency derate.
+     */
+    fun livePackTempC(): Double? {
+        val r = _readings.value
+        if (!r.connected || r.batteryTempC == null) return null
+        if (System.currentTimeMillis() - r.lastUpdateMs > LIVE_SOC_FRESH_MS) return null
+        return r.batteryTempC
+    }
+
+    /** one (distance, SoC) pair of the trip: drives the windowed live factor */
+    data class SocSample(val km: Double, val socPercent: Double)
+
+    /** history older than this behind the current position is never needed */
+    const val SOC_HISTORY_KEEP_KM = 60.0
+
+    private val socHistory = ArrayDeque<SocSample>()
+
+    /** record a poll sample while navigating (cleared on trip/anchor reset) */
+    fun recordSocSample(km: Double, socPercent: Double) {
+        synchronized(socHistory) {
+            socHistory.addLast(SocSample(km, socPercent))
+            while (socHistory.size > 2 && km - socHistory.first().km > SOC_HISTORY_KEEP_KM) {
+                socHistory.removeFirst()
+            }
+            while (socHistory.size > 2400) socHistory.removeFirst()
+        }
+    }
+
+    fun socHistorySnapshot(): List<SocSample> = synchronized(socHistory) { socHistory.toList() }
+
+    fun clearSocHistory() = synchronized(socHistory) { socHistory.clear() }
 
     /** start-of-trip SoC captured when navigation begins */
     private val _tripStartSoc = MutableStateFlow<Double?>(null)
@@ -61,20 +98,38 @@ object ObdState {
     @Volatile
     var tripAnchorKm: Double = 0.0
 
+    /**
+     * Net HV energy integrated while driving (kWh): ∫ V·I dt from the HV
+     * voltage/current PIDs. Sign convention is NOT verified on the real car,
+     * so consumers must gate it against the SoC-derived estimate
+     * (see `isHvEnergyPlausible`).
+     */
+    @Volatile
+    var tripHvEnergyKwh: Double = 0.0
+
+    fun accumulateHvEnergy(kw: Double, dtSec: Double) {
+        tripHvEnergyKwh += kw * dtSec / 3600.0
+    }
+
     /** last live consumption factor computed for the active plan (display) */
     @Volatile
     var lastLiveFactor: Double? = null
 
-    /** integrate one poll tick (1 s) of driving */
+    /**
+     * Integrate one poll tick of driving. Seconds only accrue while the car is
+     * moving, so charge stops and long traffic pauses cannot drag the live
+     * average speed (and therefore the projected ETA) down.
+     */
     fun accumulateTrip(speedKmh: Double, dtSec: Double) {
         tripKmDriven += speedKmh / 3600.0 * dtSec
-        tripSeconds += dtSec
+        if (speedKmh > MOVING_SPEED_KMH) tripSeconds += dtSec
     }
 
     fun resetTripDistance() {
         tripKmDriven = 0.0
         tripSeconds = 0.0
         tripAnchorKm = 0.0
+        tripHvEnergyKwh = 0.0
         lastLiveFactor = null
     }
 
@@ -95,6 +150,7 @@ object ObdState {
             )
         } else {
             // drop stale readings so the UI never shows dead data as live
+            clearSocHistory()
             Readings(connected = false)
         }
     }
@@ -102,6 +158,9 @@ object ObdState {
     fun resetTripSoc() {
         _tripStartSoc.value = null
         tripSawCharge = false
+        // a new trip or a new charge anchor: old SoC samples would mix
+        // pre/post-charge levels into the windowed factor
+        clearSocHistory()
     }
 
     fun markTripStart() {

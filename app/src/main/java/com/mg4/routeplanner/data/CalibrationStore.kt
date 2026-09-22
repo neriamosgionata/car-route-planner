@@ -4,11 +4,24 @@ import android.content.Context
 import android.content.SharedPreferences
 
 /**
+ * Read side of the calibration state consumed by the physics model.
+ * Kept as an interface so [ConsumptionModel] and the planner can be unit
+ * tested without an Android Context.
+ */
+interface Calibration {
+    /** Bias multiplier applied to predicted consumption. 1.0 = model neutral. */
+    fun bias(vehicleId: String): Double
+
+    /** User-set "my typical consumption" in kWh/100 km, or null when unset. */
+    fun typicalConsumptionKwhPer100km(vehicleId: String): Double?
+}
+
+/**
  * Self-calibration: the app compares predicted vs actual energy use and
  * adjusts a per-vehicle bias multiplier (this is the core of ABRP-style
  * accuracy improvement over time).
  */
-class CalibrationStore(context: Context) {
+class CalibrationStore(context: Context) : Calibration {
 
     private val prefs: SharedPreferences =
         context.getSharedPreferences("calibration", Context.MODE_PRIVATE)
@@ -21,7 +34,7 @@ class CalibrationStore(context: Context) {
     }
 
     /** Bias multiplier applied to predicted consumption. 1.0 = model neutral. */
-    fun bias(vehicleId: String): Double =
+    override fun bias(vehicleId: String): Double =
         prefs.getFloat("bias_$vehicleId", 1.0f).toDouble()
 
     /**
@@ -29,7 +42,7 @@ class CalibrationStore(context: Context) {
      * unset. The model is scaled so its flat-90 prediction matches this
      * target; OBD-learned bias refines on top of it.
      */
-    fun typicalConsumptionKwhPer100km(vehicleId: String): Double? =
+    override fun typicalConsumptionKwhPer100km(vehicleId: String): Double? =
         prefs.getFloat("typical_$vehicleId", -1f).takeIf { it > 0f }?.toDouble()
             ?: DEFAULT_TYPICAL_KWH_PER_100KM
 

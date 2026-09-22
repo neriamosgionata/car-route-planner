@@ -57,4 +57,5 @@ dependencies {
     implementation(libs.room.runtime)
     ksp(libs.room.compiler)
     debugImplementation(libs.compose.tooling)
+    testImplementation(libs.junit)
 }

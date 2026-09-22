@@ -200,6 +200,9 @@ fun ObdScreen(vm: ObdViewModel) {
                             ))
                             factor?.let { append("\nLive consumption factor: %.2f×".format(it)) }
                             append("\nDriven: %.0f km".format(ObdState.tripKmDriven))
+                            if (ObdState.tripHvEnergyKwh != 0.0) {
+                                append("\nHV energy (∫V·I): %.2f kWh".format(ObdState.tripHvEnergyKwh))
+                            }
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
