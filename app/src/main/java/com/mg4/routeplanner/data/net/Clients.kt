@@ -9,10 +9,10 @@ class OsrmClient(
     baseUrl: String = com.mg4.routeplanner.data.EnvStore.get(
         com.mg4.routeplanner.data.EnvStore.KEY_OSRM_BASE_URL
     ),
-) {
+) : com.mg4.routeplanner.route.RouteFetcher {
     private val base = baseUrl.trimEnd('/')
 
-    suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute {
+    override suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute {
         val url = "$base/route/v1/car/" +
             "$startLon,$startLat;$endLon,$endLat" +
             "?overview=full&geometries=polyline6&steps=true&annotations=false"
@@ -30,14 +30,14 @@ class OsrmClient(
 class ElevationClient(
     private val net: NetClient,
     baseUrl: String = "https://api.open-meteo.com",
-) {
+) : com.mg4.routeplanner.route.ElevationFetcher {
 
     private val base = baseUrl.trimEnd('/')
 
     /** number of 429/5xx retries with backoff before giving up */
     private val maxRetries = 2
 
-    suspend fun elevations(points: List<Pair<Double, Double>>): List<Double> {
+    override suspend fun elevations(points: List<Pair<Double, Double>>): List<Double> {
         val out = ArrayList<Double>(points.size)
         for (chunk in points.chunked(100)) {
             var attempt = 0
@@ -70,11 +70,11 @@ class ElevationClient(
 class WeatherClient(
     private val net: NetClient,
     baseUrl: String = "https://api.open-meteo.com",
-) {
+) : com.mg4.routeplanner.route.WeatherFetcher {
 
     private val base = baseUrl.trimEnd('/')
 
-    suspend fun current(lat: Double, lon: Double): WeatherResponse {
+    override suspend fun current(lat: Double, lon: Double): WeatherResponse {
         val url = "$base/v1/forecast?latitude=$lat&longitude=$lon" +
             "&current=temperature_2m,wind_speed_10m&forecast_days=1"
         return net.getJson(url, WeatherResponse.serializer())

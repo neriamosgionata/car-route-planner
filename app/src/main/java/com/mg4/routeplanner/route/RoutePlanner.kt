@@ -4,10 +4,7 @@ import com.mg4.routeplanner.data.Calibration
 import com.mg4.routeplanner.data.ConsumptionModel
 import com.mg4.routeplanner.data.GeoTools
 import com.mg4.routeplanner.data.VehicleProfile
-import com.mg4.routeplanner.data.net.ElevationClient
 import com.mg4.routeplanner.data.net.OcmClient
-import com.mg4.routeplanner.data.net.OsrmClient
-import com.mg4.routeplanner.data.net.WeatherClient
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -78,10 +75,10 @@ data class PlanResult(
 class RoutePlanner(
     private val vehicle: VehicleProfile,
     private val calibration: Calibration,
-    private val osrm: OsrmClient,
-    private val elevation: ElevationClient,
-    private val weatherClient: WeatherClient,
-    private val ocm: OcmClient,
+    private val osrm: RouteFetcher,
+    private val elevation: ElevationFetcher,
+    private val weatherClient: WeatherFetcher,
+    private val ocm: ChargerFinder,
 ) {
 
     private val model = ConsumptionModel(vehicle, calibration)
