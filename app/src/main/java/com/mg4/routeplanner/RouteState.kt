@@ -11,7 +11,7 @@ object RouteState {
     const val DEFAULT_VEHICLE_ID: String = "mg4-xpower"
     const val DEFAULT_MAX_CHARGE_SOC: Double = 0.80
     const val DEFAULT_ARRIVAL_BUFFER_SOC: Double = 0.10
-    const val DEFAULT_CHARGER_ARRIVAL_SOC: Double = 0.15
+    const val DEFAULT_CHARGER_ARRIVAL_SOC: Double = 0.10
 
     @Volatile
     var plan: PlanResult? = null

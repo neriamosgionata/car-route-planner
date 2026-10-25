@@ -83,6 +83,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -901,12 +902,24 @@ fun MapTab(vm: PlanViewModel) {
             }
         }
 
+        // keep the map FABs clear of the stops drawer while it is open. The
+        // drawer is pushed down by the suggestion card when the search field is
+        // still focused, so measure the whole top column (search + suggestions
+        // + drawer), not just the drawer card: FAB top = 88 dp, column bottom =
+        // 12 dp + column height, 8 dp gap => offset = height - 68 dp.
+        val stopsDrawerOffset = if (stopsDrawerOpen && plan != null) {
+            val h = with(LocalDensity.current) { topUiHeightPx.toDp() }
+            if (h > 68.dp) h - 68.dp else 0.dp
+        } else {
+            0.dp
+        }
+
         FloatingActionButton(
             onClick = { myLocationOrAskPermission(thenApply = false) },
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(16.dp)
-                .padding(top = 72.dp),
+                .padding(top = 72.dp + stopsDrawerOffset),
         ) {
             Icon(Icons.Filled.MyLocation, contentDescription = "My location")
         }
@@ -928,7 +941,7 @@ fun MapTab(vm: PlanViewModel) {
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(16.dp)
-                .padding(top = 140.dp),
+                .padding(top = 140.dp + stopsDrawerOffset),
             containerColor = if (showChargers) {
                 MaterialTheme.colorScheme.primaryContainer
             } else {
@@ -1149,7 +1162,14 @@ fun MapTab(vm: PlanViewModel) {
                     tint = MaterialTheme.colorScheme.secondary,
                     modifier = Modifier.size(18.dp),
                 )
-                Text("Max", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(0.2f))
+                Text(
+                    "Max",
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(84.dp),
+                )
                 Slider(
                     value = state.maxChargeSoc,
                     onValueChange = { vm.setMaxChargeSoc(it) },
@@ -1170,7 +1190,14 @@ fun MapTab(vm: PlanViewModel) {
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(18.dp),
                 )
-                Text("Charger min", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(0.2f))
+                Text(
+                    "Charger min",
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(84.dp),
+                )
                 Slider(
                     value = state.chargerArrivalSoc,
                     onValueChange = { vm.setChargerArrivalSoc(it) },
@@ -1191,7 +1218,14 @@ fun MapTab(vm: PlanViewModel) {
                     tint = MaterialTheme.colorScheme.tertiary,
                     modifier = Modifier.size(18.dp),
                 )
-                Text("Destination", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(0.2f))
+                Text(
+                    "Destination",
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(84.dp),
+                )
                 Slider(
                     value = state.arrivalBufferSoc,
                     onValueChange = { vm.setArrivalBufferSoc(it) },

@@ -166,9 +166,35 @@ class RoutePlannerTest {
     }
 
     @Test
-    fun `a deeper leg failure unwinds and retries the same stop with a higher target`() = runTest {
-        // real elevation on the onward leg adds ~0.15 SoC of energy, so the
-        // exact target lands below the buffer and the +10% ladder must fire
+    fun `a committed stop keeps the plan distance and cumulative km continuous`() = runTest {
+        // the charger sits off the corridor, so the committed plan drives
+        // dep -> charger -> destination: the plan distance must include that
+        // legA detour, and the cumulative km timeline (navigation positioning)
+        // must never step backwards at the stop
+        val charger = testCharger(id = 1, name = "C1", latitude = 48.8, longitude = 8.2)
+        val (p, _) = planner(chargers = listOf(charger))
+        val direct = GeoTools.distanceKm(47.0, 8.0, 51.047, 8.0)
+        val plan = p.planSimple(47.0, 51.047)
+        val stop = plan.stops.single()
+
+        assertEquals("distance", direct + stop.detourKm, plan.distanceKm, 1.0)
+        // the sampled geometry's own cumulative km matches the plan distance
+        // within the decimation sampling error (sub-metre per 450 km)
+        assertEquals(plan.distanceKm, plan.points.last().cumulativeKm, 0.1)
+        for (i in 1 until plan.points.size) {
+            assertTrue(
+                "cumulative km moved backwards at point $i: " +
+                    "${plan.points[i - 1].cumulativeKm} -> ${plan.points[i].cumulativeKm}",
+                plan.points[i].cumulativeKm >= plan.points[i - 1].cumulativeKm - 1e-9,
+            )
+        }
+    }
+
+    @Test
+    fun `the commit charges for the real onward leg, not the flat estimate`() = runTest {
+        // the onward leg climbs 2400 m: a target from the flat straight-line
+        // estimate arrives below the buffer and the deeper stop search would
+        // commit a micro-stop. The commit must charge for the profile it drives.
         val elevation = FakeElevationFetcher().apply {
             rampHeightM = 2400.0
             rampWhenFirstLonNear = 8.05
@@ -181,10 +207,47 @@ class RoutePlannerTest {
         p.onProgress = { stages += it }
         val plan = p.planSimple(47.0, 51.15, arrivalBufferSoc = 0.02)
         val stop = plan.stops.single()
-        // the +10% raise clamps at the max charge, which is enough here
+        // the real requirement exceeds the cap here, so the cap charge is right
         assertTrue("target ${stop.targetSoc}", stop.targetSoc > 0.75)
         assertTrue(plan.arrivalSoc >= 0.02 - 1e-9)
-        assertTrue("stages=$stages", stages.any { it.contains("charging longer") })
+        assertTrue("stages=$stages", stages.none { it.contains("charging longer") })
+    }
+
+    @Test
+    fun `a real-terrain onward leg does not chain micro-stops`() = runTest {
+        // 666 km, a fast charger every ~22 km, and every onward leg climbs
+        // 1200 m: a charge target from the flat estimate undercharges each leg
+        // by ~13 % SoC and the deeper stop search commits a chain of micro-stops
+        // (the device A1 corridor produced five). Charging for the real profile
+        // keeps the plan at the two stops the physics needs.
+        val elevation = FakeElevationFetcher().apply {
+            rampHeightM = 1200.0
+            rampWhenFirstLonNear = 8.05
+        }
+        val xpower = VehicleRegistry.byId("mg4-xpower")
+        val chargers = (0..28).map { i ->
+            testCharger(
+                id = (i + 1).toLong(),
+                name = "C$i",
+                latitude = 47.3 + i * 0.2,
+                longitude = 8.05,
+                powerKw = 150.0,
+            )
+        }
+        val (p, _) = planner(
+            elevation = elevation,
+            finder = com.mg4.routeplanner.RadiusChargerFinder(chargers),
+            vehicleProfile = xpower,
+        )
+
+        val plan = p.planSimple(47.0, 53.0)
+
+        assertEquals(
+            "stops=" + plan.stops.joinToString { "${it.name}@${it.distanceFromStartKm.toInt()}km" },
+            2,
+            plan.stops.size,
+        )
+        assertTrue("arrival ${plan.arrivalSoc}", plan.arrivalSoc >= 0.10 - 1e-9)
     }
 
     @Test
@@ -209,20 +272,134 @@ class RoutePlannerTest {
     }
 
     @Test
-    fun `an infeasible exact target commits the minimum charge`() = runTest {
+    fun `an infeasible exact target charges to the cap rather than the minimum`() = runTest {
         // c1's leg to the destination cannot be done on one charge (exact
-        // target > cap), so it charges the minimum and a second stop solves it
+        // target > cap): the stop must charge to the cap so the second leg
+        // starts with maximum reach, and a second stop finishes the route.
+        // Charging the minimum instead commits a chain of micro-stops and
+        // explodes the backtracking search (dense-pool regression below).
         val c1 = testCharger(id = 1, name = "C1", latitude = 50.15, longitude = 8.0)
         val c2 = testCharger(id = 2, name = "C2", latitude = 52.94, longitude = 8.0)
         val (p, _) = planner(chargers = listOf(c1, c2))
         val plan = p.planSimple(47.0, 55.687)
         assertEquals("stops=${plan.stops}", 2, plan.stops.size)
         val first = plan.stops[0]
-        // charging to the cap here would overshoot downstream; the infeasible
-        // candidate charges the minimum and the ladder converges just enough
-        assertTrue("target ${first.targetSoc}", first.targetSoc < 0.79)
+        assertEquals("target ${first.targetSoc}", vehicle.maxChargeSoc, first.targetSoc, 1e-9)
         assertTrue("target ${first.targetSoc} arrival ${first.arrivalSoc}", first.targetSoc > first.arrivalSoc)
         assertTrue(plan.arrivalSoc >= 0.10 - 1e-9)
+    }
+
+    @Test
+    fun `a long route with a dense charger pool plans without exhausting the search budget`() = runTest {
+        // real-corridor shape: ~666 km at the fake's 90 km/h, a fast charger
+        // every ~22 km, XPower consumption -> the first stop's exact target
+        // exceeds the cap, so the plan needs a second stop
+        val xpower = VehicleRegistry.byId("mg4-xpower")
+        val chargers = (0..28).map { i ->
+            testCharger(
+                id = (i + 1).toLong(),
+                name = "C$i",
+                latitude = 47.3 + i * 0.2,
+                longitude = 8.05,
+                powerKw = 150.0,
+            )
+        }
+        val routes = FakeRouteFetcher(avgSpeedKmh = 90.0)
+        val (p, _) = planner(
+            routes = routes,
+            finder = com.mg4.routeplanner.RadiusChargerFinder(chargers),
+            vehicleProfile = xpower,
+        )
+
+        val plan = p.planSimple(47.0, 53.0)
+
+        // the physics forecast for this fixture: one stop where the 85 % window
+        // ends (~358 km, charged towards the cap) and one more where the 65 %
+        // window from the cap ends (~632 km) -> two stops, arrival at the buffer
+        assertEquals(
+            "stops=" + plan.stops.joinToString { "${it.name}@${it.distanceFromStartKm.toInt()}km" },
+            2,
+            plan.stops.size,
+        )
+        assertEquals(358.0, plan.stops[0].distanceFromStartKm, 40.0)
+        assertTrue("arrival ${plan.arrivalSoc}", plan.arrivalSoc >= 0.10 - 1e-9)
+    }
+
+    @Test
+    fun `planning scenario sweep stays feasible and inside the search budget`() = runTest {
+        data class Scenario(
+            val name: String,
+            val vehicleId: String,
+            val distanceKm: Double,
+            val chargerCount: Int,
+            val tempC: Double,
+        )
+        val scenarios = listOf(
+            Scenario("xpower 400 km / 19 chargers", "mg4-xpower", 400.0, 19, 20.0),
+            Scenario("xpower 666 km / 29 chargers", "mg4-xpower", 666.0, 29, 20.0),
+            Scenario("xpower 666 km / 5 chargers", "mg4-xpower", 666.0, 5, 20.0),
+            Scenario("xpower 900 km / 41 chargers", "mg4-xpower", 900.0, 41, 20.0),
+            Scenario("xpower 900 km / 41 chargers, 0 C", "mg4-xpower", 900.0, 41, 0.0),
+            Scenario("mg4-64 966 km / 44 chargers", "mg4-64", 966.0, 44, 20.0),
+            Scenario("mg4-51 800 km / 37 chargers", "mg4-51", 800.0, 37, 20.0),
+            Scenario("xpower 1100 km / 50 chargers", "mg4-xpower", 1100.0, 50, 20.0),
+        )
+        for (s in scenarios) {
+            val profile = VehicleRegistry.byId(s.vehicleId)
+            val endLat = 47.0 + s.distanceKm / 111.19
+            val chargerStepDeg = (s.distanceKm / s.chargerCount) / 111.19
+            val chargers = (1..s.chargerCount).map { i ->
+                testCharger(
+                    id = i.toLong(),
+                    name = "C$i",
+                    latitude = 47.0 + i * chargerStepDeg,
+                    longitude = 8.05,
+                    powerKw = 150.0,
+                )
+            }
+            val routes = FakeRouteFetcher(avgSpeedKmh = 90.0)
+            val (p, _) = planner(
+                routes = routes,
+                finder = com.mg4.routeplanner.RadiusChargerFinder(chargers),
+                vehicleProfile = profile,
+                weather = com.mg4.routeplanner.FakeWeatherFetcher(tempC = s.tempC),
+            )
+
+            val plan = p.plan(
+                47.0, 8.0, endLat, 8.0, 1.0,
+                tempC = s.tempC,
+                maxChargeSoc = profile.maxChargeSoc,
+                arrivalBufferSoc = profile.arrivalBufferSoc,
+            )
+
+            assertTrue(
+                "${s.name}: arrival ${plan.arrivalSoc}",
+                plan.arrivalSoc >= profile.arrivalBufferSoc - 1e-9,
+            )
+            assertTrue("${s.name}: no charging stop", plan.stops.isNotEmpty())
+            var prevKm = -1.0
+            for (stop in plan.stops) {
+                assertTrue(
+                    "${s.name}: stop order ${stop.distanceFromStartKm} after $prevKm",
+                    stop.distanceFromStartKm > prevKm,
+                )
+                prevKm = stop.distanceFromStartKm
+                assertTrue(
+                    "${s.name}: ${stop.name} target ${stop.targetSoc} arrival ${stop.arrivalSoc}",
+                    stop.targetSoc >= stop.arrivalSoc - 1e-9 &&
+                        stop.targetSoc <= profile.maxChargeSoc + 1e-9,
+                )
+            }
+            // one initial route + one onward route per committed leg + the
+            // stage-2 evaluation budget per leg (the old policy blew through
+            // this by re-running whole subtrees from every ladder rung)
+            val budget = 1 + (plan.stops.size + 1) * (STAGE2_MAX_EVALUATIONS + 2)
+            assertTrue("${s.name}: route calls ${routes.calls.size} > $budget", routes.calls.size <= budget)
+            println(
+                "SWEEP ${s.name}: stops=${plan.stops.size} calls=${routes.calls.size} " +
+                    "arrival=${(plan.arrivalSoc * 100).toInt()}% duration=${plan.durationMinutes.toInt()}min"
+            )
+        }
     }
 
     @Test
@@ -375,31 +552,34 @@ class RoutePlannerTest {
 
     @Test
     fun `the table response drives the committed choice, not the stage-1 estimate`() = runTest {
-        val near = testCharger(id = 1, name = "Near", latitude = 48.8, longitude = 8.0, powerKw = 50.0)
-        val detour = testCharger(id = 2, name = "Detour", latitude = 48.8, longitude = 8.3, powerKw = 350.0)
-        // two clearly inferior on-route decoys push the pool past the stage-2
-        // batch size so the table path runs at all
-        val decoys = listOf(
-            testCharger(id = 3, name = "D1", latitude = 47.2, longitude = 8.0, powerKw = 50.0),
-            testCharger(id = 4, name = "D2", latitude = 47.4, longitude = 8.0, powerKw = 50.0),
-        )
-        val pool = listOf(near, detour) + decoys
-        // stage 1 (uniform 1.3x / 95 km/h) prefers the fast detour
+        // four feasible candidates on one crossing: stage 1 ranks Mid1 first,
+        // stage 2 stops after the first batch once the remaining estimates can
+        // no longer beat the winner
+        val fast = testCharger(id = 1, name = "Fast", latitude = 48.8, longitude = 8.3, powerKw = 350.0)
+        val slow = testCharger(id = 2, name = "Slow", latitude = 48.8, longitude = 8.0, powerKw = 50.0)
+        val mid1 = testCharger(id = 3, name = "Mid1", latitude = 48.8, longitude = 8.1, powerKw = 150.0)
+        val mid2 = testCharger(id = 4, name = "Mid2", latitude = 48.8, longitude = 8.2, powerKw = 150.0)
+        val pool = listOf(fast, slow, mid1, mid2)
+
         val (straightPlanner, _) = planner(chargers = pool, matrix = null)
-        val straight = straightPlanner.planSimple(47.0, 51.047)
-        // the table makes Near's approach 100x slower: if the response is
-        // ignored (or the ranking reversed), the planner still commits Near
+        val straight = straightPlanner.planSimple(47.0, 50.9)
+        // the table makes the stage-1 winner's approach 100x slower: the
+        // refined ranking must drop it behind the stage-2 batch cut and commit
+        // a different candidate. If the response is ignored, Mid1 wins both.
         val matrix = FakeMatrixFetcher().apply {
             override = { _, _, toLat, toLon ->
-                if (abs(toLat - 48.8) < 0.01 && abs(toLon - 8.0) < 0.01) 1.0 to 100_000.0 else null
+                if (abs(toLat - 48.8) < 0.01 && abs(toLon - 8.1) < 0.01) 1.0 to 100_000.0 else null
             }
         }
         val (refinedPlanner, _) = planner(chargers = pool, matrix = matrix)
-        val refined = refinedPlanner.planSimple(47.0, 51.047)
+        val refined = refinedPlanner.planSimple(47.0, 50.9)
 
         assertEquals(1, matrix.calls.size)
-        assertEquals("straight stops=${straight.stops}", "Near", straight.stops.single().name)
-        assertEquals("refined stops=${refined.stops}", "Detour", refined.stops.single().name)
+        assertEquals("straight stops=${straight.stops}", "Mid1", straight.stops.single().name)
+        assertTrue(
+            "refined stops=${refined.stops}",
+            refined.stops.single().name in setOf("Fast", "Slow", "Mid2"),
+        )
     }
 
     @Test
@@ -593,8 +773,8 @@ class RoutePlannerTest {
         // unscaled FakeCalibration prediction for the same one-stop plan.
         // The charger sits at 49.35 so the exact target stays below the charge
         // cap under both calibrations — with a longer onward leg the production
-        // target would exceed the cap and the planner would fall back to the
-        // infeasible-branch minimum charge instead of the scaled exact target.
+        // target would exceed the cap and the commit would clamp to the
+        // infeasible-branch cap charge instead of the scaled exact target.
         val charger = testCharger(id = 1, name = "C1", latitude = 49.35, longitude = 8.0)
         val (baselinePlanner, _) = planner(chargers = listOf(charger))
         val baseline = baselinePlanner.planSimple(47.0, 51.047)

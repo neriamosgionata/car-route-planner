@@ -649,11 +649,30 @@ class RoutePlanner(
             state.gainTotal += simAReal.profile.gainAt.last()
             state.lossTotal += simAReal.profile.lossAt.last()
             state.driveSec = lowSec + chosen.legA.durationSec
+            // the stop is where the car actually is after the detour: advance
+            // the accumulator by legA so the onward leg's cumulative km (the
+            // navigation timeline) continues from the charger, and the final
+            // plan distance includes every detour
             val stopKm = state.cumKm + chosen.legA.distanceM / 1000.0
+            state.cumKm = stopKm
 
+            // charge against the REAL onward leg, not the flat estimate the
+            // candidate was ranked with: the committed stop must arrive at the
+            // destination buffer on the terrain it will actually drive. An
+            // estimate-based target undercharges real motorway legs, and the
+            // deeper stop search then commits a chain of micro-stops because
+            // the +10% ladder only fires when that search fails. A requirement
+            // beyond the cap still charges the cap (the deeper stop bridges).
+            val realProfile = legProfile(realLegB)
+            val realRequired = realProfile.energyAt.last() / usableKwh + currentBuffer
+            val committedTarget = if (realRequired > currentMaxCharge + 0.001) {
+                currentMaxCharge
+            } else {
+                maxOf(target, realRequired)
+            }
             // real terrain may put the arrival slightly above the flat estimate;
             // never charge below arrival, never beyond the user's cap
-            val continueSoc = maxOf(simAReal.arrivalSoc, minOf(target, currentMaxCharge))
+            val continueSoc = maxOf(simAReal.arrivalSoc, minOf(committedTarget, currentMaxCharge))
             stops += ChargingStop(
                 name = chosen.charger.name,
                 latitude = chosen.charger.latitude,
@@ -943,10 +962,10 @@ class RoutePlanner(
         // EXACT target: charge only enough to arrive at the destination
         // with exactly the user's arrival buffer (no coarse ladder, no
         // overshoot). Never below the arrival (no "discharge to charge").
-        // Infeasible (even max charge can't reach it): charge the MINIMUM
-        // and let backtracking (+10%) converge to just-enough — charging
-        // to max here would over-charge whenever downstream adds a stop.
-        // Ranking sees the station's deliverable power and the per-stop setup.
+        // Infeasible (one charge cannot bridge to the destination): charge to
+        // the user's cap so the next leg starts with maximum reach (see
+        // finalizeTarget). Ranking sees the station's deliverable power and
+        // the per-stop setup.
         val plan = finalizeTarget(simA.arrivalSoc, socDropB, probe.charger.powerKw)
         val arrivalSec = legA.durationSec + plan.chargeMinutes * 60 + legB.durationSec
         val detourKm = (legA.distanceM + legB.distanceM) / 1000.0 - remainingOrigM / 1000.0
@@ -965,8 +984,14 @@ class RoutePlanner(
     }
 
     /**
-     * Exact-target charge finalization shared by stage 1 and stage 2 (R5/R8):
-     * charge only enough to arrive with the user's buffer, never below the real
+     * Charge finalization shared by stage 1 and stage 2 (R5/R8):
+     * a feasible candidate charges exactly enough to arrive with the user's
+     * buffer; an infeasible one (no single charge bridges to the destination)
+     * charges to the user's cap — the next leg must start with maximum reach so
+     * the plan stays at the fewest stops. Charging the bare minimum there
+     * commits a chain of micro-stops and explodes the backtracking search (the
+     * +10 % ladder only raises the target after a whole downstream subtree has
+     * failed, and each rung re-runs that subtree). Never below the real
      * arrival, never beyond the cap; station power and the per-stop setup are
      * part of the charge minutes.
      */
@@ -979,7 +1004,7 @@ class RoutePlanner(
         val feasible = exactTarget <= currentMaxCharge + 0.001
         val minCharge = arrivalSoc + 0.005
         val target = if (feasible) maxOf(exactTarget, minCharge)
-        else minOf(minCharge, currentMaxCharge)
+        else maxOf(currentMaxCharge, arrivalSoc)
         val chargeMinutes = model.chargeTimeMinutes(arrivalSoc, target, stationPowerKw) +
             vehicle.chargingSetupMinutes
         return TargetPlan(target, chargeMinutes, feasible)

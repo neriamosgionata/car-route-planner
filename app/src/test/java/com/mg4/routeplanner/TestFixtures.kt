@@ -227,6 +227,43 @@ class FakeChargerFinder(
 }
 
 /**
+ * Radius-honoring charger finder fake. [FakeChargerFinder] returns the whole
+ * pool for every probe, which lets the FIRST probe claim every charger and
+ * collapses the departure point to the start of the leg; this fake mirrors the
+ * production sourcing shape instead: only chargers inside the queried radius
+ * (and above the power floor / fast-connector filter) are visible, so candidate
+ * departure points follow the probe grid along the route.
+ */
+class RadiusChargerFinder(
+    private val chargers: List<OcmClient.Charger>,
+) : ChargerFinder {
+    var calls = 0
+
+    override suspend fun nearby(
+        lat: Double,
+        lon: Double,
+        radiusKm: Double,
+        minPowerKw: Double,
+        limit: Int,
+        fastOnly: Boolean,
+    ): OcmClient.NearbyResult {
+        calls++
+        val visible = chargers.filter {
+            GeoTools.distanceKm(lat, lon, it.latitude, it.longitude) <= radiusKm &&
+                it.powerKw >= minPowerKw &&
+                (!fastOnly || OcmClient.isFastConnector(it.connector))
+        }.take(limit)
+        return OcmClient.NearbyResult(
+            chargers = visible.sortedWith(
+                compareByDescending<OcmClient.Charger> { it.isOperational }
+                    .thenByDescending { it.powerKw }
+            ),
+            rawCount = visible.size,
+        )
+    }
+}
+
+/**
  * Local charger lookup fake backing the cached-sourcing composite. Deliberately
  * ignores radius and limit: the composite must bound and qualify the rows.
  */

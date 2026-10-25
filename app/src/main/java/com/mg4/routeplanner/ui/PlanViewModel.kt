@@ -35,7 +35,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         val startSoc: Float = 1.0f,
         val maxChargeSoc: Float = 0.80f,
         val arrivalBufferSoc: Float = 0.10f,
-        val chargerArrivalSoc: Float = 0.15f,
+        val chargerArrivalSoc: Float = RouteState.DEFAULT_CHARGER_ARRIVAL_SOC.toFloat(),
         val plan: PlanResult? = null,
         val error: String? = null,
         val busy: Boolean = false,
