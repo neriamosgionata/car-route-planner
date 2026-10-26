@@ -116,6 +116,12 @@ class RoutePlanner(
     private val ocm: ChargerFinder,
     /** OSRM `table` collaborator (KTD2); defaults to the route fetcher when it implements it */
     private val matrix: MatrixFetcher? = osrm as? MatrixFetcher,
+    /** injectable monotonic clock for the stage timing ledger (tests pin durations) */
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    /** summary tag: `plan` for the Plan button, `replan` for the background re-plan */
+    private val label: String = "plan",
+    /** receives one timing summary per run; defaults to the Planner debug log */
+    private val onTiming: ((String) -> Unit)? = { android.util.Log.d("Planner", it) },
 ) {
 
     private val model = ConsumptionModel(vehicle, calibration)
@@ -162,6 +168,13 @@ class RoutePlanner(
 
     /** live planning-stage reporter — the UI shows the latest stage on the Plan button */
     var onProgress: ((String) -> Unit)? = null
+
+    /** per-run ledger; reset at the start of [plan] so a reused planner never mixes runs */
+    private var timing: PlanTiming? = null
+
+    private fun mark(stage: String) {
+        timing?.mark(stage)
+    }
 
     private fun report(stage: String) {
         onProgress?.invoke(stage)
@@ -277,6 +290,7 @@ class RoutePlanner(
 
         suspend fun planLeg(route: OsrmRouteLike, startSoc: Double, depth: Int): SimResult? {
             if (depth > 20 || ++attempts > 60) return null
+            mark("simulate")
             report("Simulating battery drain…")
             val sim = simulate(route, startSoc)
             if (sim.lowSoc < minSocSeen) minSocSeen = sim.lowSoc
@@ -356,6 +370,7 @@ class RoutePlanner(
             search: LegSearchState,
         ): Candidate? {
             val ranked = search.ranked ?: run {
+                mark("source")
                 report("Searching chargers near the route…")
                 var probes = collectChargers(sim, maxRadius = 20.0, failed = failedChargers)
                 if (probes.isEmpty()) {
@@ -369,6 +384,7 @@ class RoutePlanner(
                         "lowSoc=${String.format(java.util.Locale.US, "%.2f", sim.lowSoc)}"
                 )
                 if (probes.isEmpty()) return null
+                mark("rank")
                 report("Ranking chargers…")
                 var stage1 = probes
                     .mapNotNull { estimateCandidate(it, sim) }
@@ -378,6 +394,7 @@ class RoutePlanner(
                 // the direct shortlist route call shape
                 val table = matrix
                 if (stage1.size > STAGE2_BATCH_SIZE && table != null) {
+                    mark("table")
                     stage1 = refineWithTable(table, stage1, sim) ?: stage1
                 }
                 search.ranked = stage1
@@ -609,6 +626,7 @@ class RoutePlanner(
             route: OsrmRouteLike,
             depth: Int,
         ): CommitOutcome {
+            mark("commit")
             val dep = chosen.departureIndex
             state.cumEnergy = frame.baseEnergy + sim.profile.energyAt[dep]
             state.gainTotal = frame.baseGain + sim.profile.gainAt[dep]
@@ -622,6 +640,7 @@ class RoutePlanner(
             report("Verifying detour on real terrain…")
             val realLegA = legProfile(chosen.legA)
             val simAReal = simulateProfile(realLegA, chosen.departureSoc, usableKwh, thresholdSoc)
+            mark("detour-elevation")
             if (simAReal.arrivalSoc < REAL_ARRIVAL_FLOOR) {
                 restoreState(frame)
                 return CommitOutcome.WinnerUnreachable
@@ -637,6 +656,7 @@ class RoutePlanner(
                 },
             )
 
+            mark("onward")
             val realLegB = onwardLeg(chosen.charger, endLat, endLon)
             // detour = real path (dep -> charger -> dest) minus the original
             // route REMAINING from the departure point (not the whole leg)
@@ -801,6 +821,9 @@ class RoutePlanner(
         arrivalBufferSoc: Double = vehicle.arrivalBufferSoc,
         chargerArrivalSoc: Double = vehicle.chargeThresholdSoc,
     ): PlanResult {
+        val runTiming = PlanTiming(nowMs)
+        timing = runTiming
+        try {
         currentMaxCharge = maxChargeSoc.coerceIn(0.5, 0.95)
         currentBuffer = arrivalBufferSoc.coerceIn(0.0, 0.30)
         currentChargerArrival = chargerArrivalSoc.coerceIn(0.0, 0.30)
@@ -810,10 +833,12 @@ class RoutePlanner(
             WeatherSample(tempC, headwindKmh)
         } else {
             // sample weather at the route midpoint; reuse this route as the first leg
+            mark("route")
             val initial = osrm.route(startLat, startLon, endLat, endLon)
             ahead = toRouteLike(initial)
             val mid = GeoTools.decodePolyline(initial.geometry, 6)
                 .let { pts -> pts[pts.size / 2] }
+            mark("weather")
             val w = try {
                 weatherClient.current(mid.first, mid.second)
             } catch (_: Exception) {
@@ -835,7 +860,9 @@ class RoutePlanner(
         osrmCache.clear()
         tableCache.clear()
         report("Routing start → destination…")
+        if (ahead == null) mark("route")
         val firstLeg = ahead ?: toRouteLike(osrm.route(startLat, startLon, endLat, endLon))
+        mark("prepare")
 
         val session = PlannerSession(endLat, endLon)
         val finalSim = session.planLeg(firstLeg, startSoc.coerceIn(0.0, 1.0), depth = 0)
@@ -858,6 +885,9 @@ class RoutePlanner(
             points = session.allPoints,
             stops = session.stops,
         )
+        } finally {
+            onTiming?.invoke(runTiming.summary(label, ocmCalls = ocm.remoteCalls))
+        }
     }
 
     /** real onward route to the destination, cached per start/end */
@@ -937,7 +967,9 @@ class RoutePlanner(
         aheadLegDistM: Double,
     ): Candidate {
         val dep = sim.profile.samples[probe.departureIndex]
+        mark("stage2-net")
         val legA = cachedRoute(dep.lat, dep.lon, probe.charger.latitude, probe.charger.longitude)
+        mark("stage2-eval")
         val simA = simulateProfile(flatProfile(legA), probe.departureSoc, usableKwh, thresholdSoc)
         if (simA.arrivalSoc < REAL_ARRIVAL_FLOOR) {
             android.util.Log.d(
@@ -1033,12 +1065,16 @@ class RoutePlanner(
      * Falls back to flat elevation if the elevation service is unavailable.
      */
     private suspend fun legProfile(route: OsrmRouteLike): LegProfile {
-        profileCache[route.geometry]?.let { return it }
+        profileCache[route.geometry]?.let {
+            mark("profile-cache")
+            return it
+        }
         val coords = GeoTools.decodePolyline(route.geometry, 6)
         if (coords.size < 2) {
             throw IllegalStateException("Route too short or could not be resolved.")
         }
         val samplesRaw = decimate(coords, stepMeters = 400.0)
+        mark("elevation-fetch")
         val elevations = try {
             val e = elevation.elevations(samplesRaw)
             if (e.size != samplesRaw.size) {
@@ -1053,6 +1089,7 @@ class RoutePlanner(
         }
         // DEM noise fabricates climb and regen: gain/loss accumulate on the
         // filtered profile (R7). Flat fallback stays flat; cache key unchanged.
+        mark("profile-build")
         val filteredElevations = filterElevations(elevations)
         val samples = samplesRaw.mapIndexed { i, (lat, lon) -> LegSample(lat, lon, filteredElevations[i]) }
         val totalKm = route.distanceM / 1000.0

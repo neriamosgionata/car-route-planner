@@ -409,6 +409,7 @@ class ObdService : Service() {
                     elevation = ElevationClient(net),
                     weatherClient = WeatherClient(net),
                     ocm = ChargerSourcing.create(this@ObdService, net),
+                    label = "replan",
                 )
                 planner.setLiveConsumptionFactor(factor)
                 planner.setBatteryTempC(ObdState.livePackTempC())
