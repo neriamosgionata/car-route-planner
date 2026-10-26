@@ -160,6 +160,8 @@ class MapScreen(carContext: CarContext) : Screen(carContext) {
     private fun formatSummary(plan: PlanResult): String {
         val stops = if (plan.stops.isEmpty()) "no charging stops" else "${plan.stops.size} charging stop(s)"
         // durationMinutes already includes all charging time
-        return "${"%.1f".format(plan.distanceKm)} km · ${"%.0f".format(plan.durationMinutes)} min · $stops"
+        val base = "${"%.1f".format(plan.distanceKm)} km · ${"%.0f".format(plan.durationMinutes)} min · $stops"
+        val notice = com.mg4.routeplanner.data.RoadModeStore.notice(plan.requestedRoadMode, plan.usedRoadMode)
+        return if (notice != null) "$base · $notice" else base
     }
 }

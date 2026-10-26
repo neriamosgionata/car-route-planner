@@ -9,6 +9,13 @@ import okhttp3.Request
 import java.util.concurrent.TimeUnit
 
 class NetClient {
+    /** Non-2xx response with its body retained so callers can classify protocol errors. */
+    class HttpStatusException(
+        val statusCode: Int,
+        val body: String,
+        url: String,
+    ) : IllegalStateException("HTTP $statusCode for $url")
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -33,7 +40,7 @@ class NetClient {
                     }
                     val retryable = resp.code == 429 || resp.code >= 500
                     if (!retryable || ++attempt >= 2) {
-                        throw IllegalStateException("HTTP ${resp.code} for $url")
+                        throw HttpStatusException(resp.code, resp.body?.string().orEmpty(), url)
                     }
                 }
                 delay(1200L * attempt)

@@ -897,6 +897,10 @@ fun MapTab(vm: PlanViewModel) {
                                 runCatching { sheetState.expand() }
                             }
                         },
+                        fallbackNotice = com.mg4.routeplanner.data.RoadModeStore.notice(
+                            p.requestedRoadMode,
+                            p.usedRoadMode,
+                        ),
                     )
                 }
             }
@@ -1124,6 +1128,27 @@ fun MapTab(vm: PlanViewModel) {
                     },
                     modifier = Modifier.weight(1f).height(36.dp),
                 )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                // road-type routing mode; changing it clears the plan (R3)
+                com.mg4.routeplanner.route.RoadMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = state.roadMode == mode,
+                        onClick = { vm.setRoadMode(mode) },
+                        enabled = !navigating && !state.busy,
+                        label = {
+                            Text(
+                                com.mg4.routeplanner.data.RoadModeStore.label(mode),
+                                maxLines = 1,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        },
+                        modifier = Modifier.weight(1f).height(36.dp),
+                    )
+                }
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1497,6 +1522,7 @@ private fun StopsDrawer(
     stops: List<com.mg4.routeplanner.route.ChargingStop>,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    fallbackNotice: String? = null,
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -1525,6 +1551,33 @@ private fun StopsDrawer(
                 )
                 IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
                     Icon(Icons.Filled.Close, contentDescription = "Close stops", modifier = Modifier.size(16.dp))
+                }
+            }
+            if (fallbackNotice != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                        .background(
+                            MaterialTheme.colorScheme.errorContainer,
+                            MaterialTheme.shapes.small,
+                        )
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Warning,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        fallbackNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
             }
             if (stops.isEmpty()) {

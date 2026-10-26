@@ -85,8 +85,15 @@ data class PlanResult(
     val geometryPolyline6: String,
     val points: List<RoutePoint>,
     val stops: List<ChargingStop>,
+    /** mode the driver requested; Both when the selector was not used */
+    val requestedRoadMode: RoadMode = RoadMode.BOTH,
+    /** mode the route was actually planned with (Both after a fallback) */
+    val usedRoadMode: RoadMode = RoadMode.BOTH,
+    /** why a non-Both request fell back, null when the plan used the requested mode */
+    val roadModeFallbackReason: String? = null,
 ) {
     val hasChargingStops: Boolean get() = stops.isNotEmpty()
+    val isRoadModeFallback: Boolean get() = requestedRoadMode != usedRoadMode
 }
 
 /**
@@ -116,6 +123,10 @@ class RoutePlanner(
     private val ocm: ChargerFinder,
     /** OSRM `table` collaborator (KTD2); defaults to the route fetcher when it implements it */
     private val matrix: MatrixFetcher? = osrm as? MatrixFetcher,
+    /** selected road mode; Both is today's fastest route */
+    private val roadMode: RoadMode = RoadMode.BOTH,
+    /** backend capability probe; defaults to the route fetcher when it implements it */
+    private val support: RoadModeSupport? = osrm as? RoadModeSupport,
     /** injectable monotonic clock for the stage timing ledger (tests pin durations) */
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
     /** summary tag: `plan` for the Plan button, `replan` for the background re-plan */
@@ -168,6 +179,9 @@ class RoutePlanner(
 
     /** live planning-stage reporter — the UI shows the latest stage on the Plan button */
     var onProgress: ((String) -> Unit)? = null
+
+    /** mode the current attempt plans with; Both after a fallback retry */
+    private var activeMode: RoadMode = roadMode
 
     /** per-run ledger; reset at the start of [plan] so a reused planner never mixes runs */
     private var timing: PlanTiming? = null
@@ -582,9 +596,9 @@ class RoutePlanner(
             val seedCoords = seeds.map { it.probe.charger.let { c -> c.latitude to c.longitude } }
             val sources = probeCoords + seedCoords
             val destinations = seedCoords + (endLat to endLon)
-            val key = tableKey(sources, destinations)
+            val key = tableKey(sources, destinations, activeMode)
             val table = tableCache[key] ?: try {
-                fetcher.table(sources, destinations).also { tableCache[key] = it }
+                fetcher.table(sources, destinations, activeMode).also { tableCache[key] = it }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -607,9 +621,10 @@ class RoutePlanner(
         private fun tableKey(
             sources: List<Pair<Double, Double>>,
             destinations: List<Pair<Double, Double>>,
+            mode: RoadMode,
         ): String {
             fun fmt(p: Pair<Double, Double>) = String.format(java.util.Locale.US, "%.6f,%.6f", p.first, p.second)
-            return sources.joinToString(";") { fmt(it) } + "|" + destinations.joinToString(";") { fmt(it) }
+            return "${mode.name}:" + sources.joinToString(";") { fmt(it) } + "|" + destinations.joinToString(";") { fmt(it) }
         }
 
         private fun matrixLeg(table: OsrmMatrix, row: Int, col: Int): OsrmRouteLike? {
@@ -663,7 +678,13 @@ class RoutePlanner(
             )
 
             mark("onward")
-            val realLegB = onwardLeg(chosen.charger, endLat, endLon)
+            val realLegB = try {
+                onwardLeg(chosen.charger, endLat, endLon)
+            } catch (e: com.mg4.routeplanner.data.net.OsrmRoutingException) {
+                // the charger cannot be left in this mode: exclude it and re-pick
+                restoreState(frame)
+                return CommitOutcome.WinnerUnreachable
+            }
             // detour = real path (dep -> charger -> dest) minus the original
             // route REMAINING from the departure point (not the whole leg)
             val remainingOrigM = route.distanceM - sim.profile.cumKmAt[dep] * 1000.0
@@ -829,18 +850,29 @@ class RoutePlanner(
     ): PlanResult {
         val runTiming = PlanTiming(nowMs)
         timing = runTiming
+        var usedMode = roadMode
+        var fallbackReason: String? = null
+        var fallbacks = 0
         try {
             currentMaxCharge = maxChargeSoc.coerceIn(0.5, 0.95)
             currentBuffer = arrivalBufferSoc.coerceIn(0.0, 0.30)
             currentChargerArrival = chargerArrivalSoc.coerceIn(0.0, 0.30)
-            report("Fetching route & weather…")
+            if (roadMode != RoadMode.BOTH && support?.supportedModes()?.contains(roadMode) == false) {
+                // the backend cannot serve this mode: plan Both once and say why
+                fallbackReason = "unsupported"
+                usedMode = RoadMode.BOTH
+            }
+            while (true) {
+                activeMode = usedMode
+                try {
+                    report("Fetching route & weather…")
             var ahead: OsrmRouteLike? = null
             val weather = if (tempC != null) {
                 WeatherSample(tempC, headwindKmh)
             } else {
                 // sample weather at the route midpoint; reuse this route as the first leg
                 mark("route")
-                val initial = osrm.route(startLat, startLon, endLat, endLon)
+                val initial = osrm.route(startLat, startLon, endLat, endLon, activeMode)
                 ahead = toRouteLike(initial)
                 val mid = GeoTools.decodePolyline(initial.geometry, 6)
                     .let { pts -> pts[pts.size / 2] }
@@ -871,7 +903,7 @@ class RoutePlanner(
                 ahead
             } else {
                 mark("route")
-                toRouteLike(osrm.route(startLat, startLon, endLat, endLon))
+                toRouteLike(osrm.route(startLat, startLon, endLat, endLon, activeMode))
             }
 
             val session = PlannerSession(endLat, endLon)
@@ -894,15 +926,37 @@ class RoutePlanner(
                 geometryPolyline6 = geometry,
                 points = session.allPoints,
                 stops = session.stops,
+                requestedRoadMode = roadMode,
+                usedRoadMode = usedMode,
+                roadModeFallbackReason = fallbackReason,
             )
+                } catch (e: com.mg4.routeplanner.data.net.OsrmRoutingException) {
+                    if (usedMode != RoadMode.BOTH && e.isModeFailure) {
+                        // the mode has no viable route here: one Both retry, then report it
+                        fallbackReason = e.code
+                        usedMode = RoadMode.BOTH
+                        fallbacks++
+                        continue
+                    }
+                    throw e
+                }
+            }
         } finally {
-            onTiming?.invoke(runTiming.summary(label, ocmCalls = ocm.remoteCalls))
+            onTiming?.invoke(
+                runTiming.summary(
+                    label,
+                    ocmCalls = ocm.remoteCalls,
+                    road = roadMode.name,
+                    used = usedMode.name,
+                    fallback = fallbacks,
+                ),
+            )
         }
     }
 
-    /** real onward route to the destination, cached per start/end */
+    /** real onward route to the destination, cached per mode and start/end */
     private suspend fun onwardLeg(charger: OcmClient.Charger, endLat: Double, endLon: Double): OsrmRouteLike =
-        cachedRoute(charger.latitude, charger.longitude, endLat, endLon)
+        cachedRoute(charger.latitude, charger.longitude, endLat, endLon, activeMode)
 
     /** flat-terrain profile for candidate scoring (no elevation network calls) */
     private fun flatProfile(route: OsrmRouteLike): LegProfile {
@@ -978,7 +1032,8 @@ class RoutePlanner(
     ): Candidate {
         val dep = sim.profile.samples[probe.departureIndex]
         mark("stage2-net")
-        val legA = cachedRoute(dep.lat, dep.lon, probe.charger.latitude, probe.charger.longitude)
+        // charger access detours always use Both; the onward legs keep the mode (KTD4)
+        val legA = cachedRoute(dep.lat, dep.lon, probe.charger.latitude, probe.charger.longitude, RoadMode.BOTH)
         mark("stage2-eval")
         val simA = simulateProfile(flatProfile(legA), probe.departureSoc, usableKwh, thresholdSoc)
         if (simA.arrivalSoc < REAL_ARRIVAL_FLOOR) {
@@ -1062,10 +1117,16 @@ class RoutePlanner(
                 .map { StepSpan(it.distance / 1000.0, it.duration) },
         )
 
-    private suspend fun cachedRoute(fromLat: Double, fromLon: Double, toLat: Double, toLon: Double): OsrmRouteLike {
-        val key = "%.6f,%.6f->%.6f,%.6f".format(fromLat, fromLon, toLat, toLon)
+    private suspend fun cachedRoute(
+        fromLat: Double,
+        fromLon: Double,
+        toLat: Double,
+        toLon: Double,
+        mode: RoadMode = activeMode,
+    ): OsrmRouteLike {
+        val key = "${mode.name}:" + "%.6f,%.6f->%.6f,%.6f".format(fromLat, fromLon, toLat, toLon)
         return osrmCache.getOrPut(key) {
-            toRouteLike(osrm.route(fromLat, fromLon, toLat, toLon))
+            toRouteLike(osrm.route(fromLat, fromLon, toLat, toLon, mode))
         }
     }
 

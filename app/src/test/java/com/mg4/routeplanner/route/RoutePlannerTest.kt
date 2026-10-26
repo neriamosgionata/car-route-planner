@@ -38,6 +38,8 @@ class RoutePlannerTest {
         vehicleProfile: VehicleProfile = vehicle,
         weather: com.mg4.routeplanner.FakeWeatherFetcher = com.mg4.routeplanner.FakeWeatherFetcher(),
         matrix: MatrixFetcher? = null,
+        roadMode: com.mg4.routeplanner.route.RoadMode = com.mg4.routeplanner.route.RoadMode.BOTH,
+        support: com.mg4.routeplanner.route.RoadModeSupport? = null,
     ): Pair<RoutePlanner, FakeRouteFetcher> {
         val p = RoutePlanner(
             vehicle = vehicleProfile,
@@ -47,6 +49,8 @@ class RoutePlannerTest {
             weatherClient = weather,
             ocm = finder,
             matrix = matrix,
+            roadMode = roadMode,
+            support = support,
         )
         return p to routes
     }
@@ -1016,5 +1020,108 @@ class RoutePlannerTest {
         val line = summaries.single()
         assertTrue(line, line.startsWith("plan-timing tag=replan"))
         assertTrue(line, line.contains("ocm=7"))
+    }
+
+    @Test
+    fun `a both plan carries no road-mode fallback metadata`() = runTest {
+        val (p, _) = planner()
+        val plan = p.planSimple(47.0, 48.35)
+
+        assertEquals(com.mg4.routeplanner.route.RoadMode.BOTH, plan.requestedRoadMode)
+        assertEquals(com.mg4.routeplanner.route.RoadMode.BOTH, plan.usedRoadMode)
+        assertNull(plan.roadModeFallbackReason)
+    }
+
+    @Test
+    fun `a highway plan uses the mode on main legs and both on charger detours`() = runTest {
+        // same dense corridor as the search-budget fixture, plus a matrix so the
+        // table path runs: the fake router ignores the mode, so the physics
+        // must match the Both plan exactly while every call carries its leg role
+        val xpower = VehicleRegistry.byId("mg4-xpower")
+        val chargers = (0..28).map { i ->
+            testCharger(
+                id = (i + 1).toLong(),
+                name = "C$i",
+                latitude = 47.3 + i * 0.2,
+                longitude = 8.05,
+                powerKw = 150.0,
+            )
+        }
+        val routes = FakeRouteFetcher(avgSpeedKmh = 90.0)
+        val matrix = com.mg4.routeplanner.FakeMatrixFetcher()
+        val (p, _) = planner(
+            routes = routes,
+            finder = com.mg4.routeplanner.RadiusChargerFinder(chargers),
+            vehicleProfile = xpower,
+            matrix = matrix,
+            roadMode = com.mg4.routeplanner.route.RoadMode.HIGHWAY,
+            support = com.mg4.routeplanner.FakeRoadModeSupport(),
+        )
+
+        val plan = p.planSimple(47.0, 53.0)
+
+        assertEquals(2, plan.stops.size)
+        assertEquals(com.mg4.routeplanner.route.RoadMode.HIGHWAY, plan.requestedRoadMode)
+        assertEquals(com.mg4.routeplanner.route.RoadMode.HIGHWAY, plan.usedRoadMode)
+        assertNull(plan.roadModeFallbackReason)
+        // the initial route goes out with the mode; charger access detours use Both
+        assertEquals(com.mg4.routeplanner.route.RoadMode.HIGHWAY, routes.modes.first())
+        assertTrue("modes=${routes.modes}", com.mg4.routeplanner.route.RoadMode.BOTH in routes.modes)
+        // the ranking table uses the mode profile
+        assertTrue("matrix calls=${matrix.calls.size}", matrix.calls.isNotEmpty())
+        assertTrue("matrix modes=${matrix.modes}", matrix.modes.all { it == com.mg4.routeplanner.route.RoadMode.HIGHWAY })
+    }
+
+    @Test
+    fun `a highway routing failure falls back to both with metadata`() = runTest {
+        val routes = FakeRouteFetcher().apply {
+            failModes = setOf(com.mg4.routeplanner.route.RoadMode.HIGHWAY)
+        }
+        val support = com.mg4.routeplanner.FakeRoadModeSupport()
+        val (p, _) = planner(
+            routes = routes,
+            roadMode = com.mg4.routeplanner.route.RoadMode.HIGHWAY,
+            support = support,
+        )
+
+        val plan = p.planSimple(47.0, 48.35)
+
+        assertEquals(com.mg4.routeplanner.route.RoadMode.HIGHWAY, plan.requestedRoadMode)
+        assertEquals(com.mg4.routeplanner.route.RoadMode.BOTH, plan.usedRoadMode)
+        assertEquals("NoRoute", plan.roadModeFallbackReason)
+        // the same coordinates were fetched in both modes: no cross-mode cache aliasing
+        assertEquals(com.mg4.routeplanner.route.RoadMode.HIGHWAY, routes.modes.first())
+        assertTrue("modes=${routes.modes}", com.mg4.routeplanner.route.RoadMode.BOTH in routes.modes)
+        assertTrue("support never probed", support.probes >= 1)
+    }
+
+    @Test
+    fun `an unsupported mode plans both once and says why`() = runTest {
+        val routes = FakeRouteFetcher()
+        val (p, _) = planner(
+            routes = routes,
+            roadMode = com.mg4.routeplanner.route.RoadMode.HIGHWAY,
+            support = com.mg4.routeplanner.FakeRoadModeSupport(
+                setOf(com.mg4.routeplanner.route.RoadMode.BOTH),
+            ),
+        )
+
+        val plan = p.planSimple(47.0, 48.35)
+
+        assertEquals(com.mg4.routeplanner.route.RoadMode.HIGHWAY, plan.requestedRoadMode)
+        assertEquals(com.mg4.routeplanner.route.RoadMode.BOTH, plan.usedRoadMode)
+        assertEquals("unsupported", plan.roadModeFallbackReason)
+        assertTrue("modes=${routes.modes}", routes.modes.all { it == com.mg4.routeplanner.route.RoadMode.BOTH })
+    }
+
+    @Test
+    fun `a charger coverage failure under highway does not fall back`() = runTest {
+        val (p, _) = planner(roadMode = com.mg4.routeplanner.route.RoadMode.HIGHWAY)
+
+        val error = runCatching { p.planSimple(47.0, 55.687, startSoc = 0.2) }.exceptionOrNull()
+
+        // no chargers in range: the coverage failure propagates instead of
+        // silently becoming a Both plan
+        assertTrue("expected no-charger failure, got $error", error is IllegalStateException)
     }
 }

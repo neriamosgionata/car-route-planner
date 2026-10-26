@@ -1,0 +1,31 @@
+services:
+  osrm-car:
+    image: docker.io/osrm/osrm-backend:v5.25.0
+    volumes:
+      - ./data:/data
+      - ./profiles/car.lua:/profiles/car.lua:ro
+    command: osrm-routed --algorithm mld /data/region.osrm
+    ports:
+      - "5000:5000"
+    restart: unless-stopped
+
+  osrm-highway:
+    image: docker.io/osrm/osrm-backend:v5.25.0
+    volumes:
+      - ./data:/data
+      - ./profiles/car-highway.lua:/profiles/car-highway.lua:ro
+    command: osrm-routed --algorithm mld /data/region-highway.osrm
+    ports:
+      - "5001:5000"
+    restart: unless-stopped
+
+  gateway:
+    image: docker.io/caddy:2-alpine
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    ports:
+      - "8080:80"
+    depends_on:
+      - osrm-car
+      - osrm-highway
+    restart: unless-stopped

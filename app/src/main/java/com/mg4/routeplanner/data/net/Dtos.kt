@@ -7,6 +7,12 @@ data class OsrmResponse(
     val code: String,
     val message: String? = null,
     val routes: List<OsrmRoute> = emptyList(),
+    val waypoints: List<OsrmWaypoint> = emptyList(),
+)
+
+@Serializable
+data class OsrmWaypoint(
+    val location: List<Double> = emptyList(),
 )
 
 @Serializable
@@ -47,6 +53,17 @@ data class OsrmTableResponse(
     val message: String? = null,
     val durations: List<List<Double?>> = emptyList(),
     val distances: List<List<Double?>> = emptyList(),
+)
+
+/** Gateway capability response: which profiles it serves and their exclusions. */
+@Serializable
+data class OsrmProfilesResponse(
+    val profiles: Map<String, OsrmProfileInfo> = emptyMap(),
+)
+
+@Serializable
+data class OsrmProfileInfo(
+    val exclude: List<String> = emptyList(),
 )
 
 @Serializable

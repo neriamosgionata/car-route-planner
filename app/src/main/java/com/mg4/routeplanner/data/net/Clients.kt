@@ -2,6 +2,8 @@ package com.mg4.routeplanner.data.net
 
 import com.mg4.routeplanner.route.MatrixFetcher
 import com.mg4.routeplanner.route.OsrmMatrix
+import com.mg4.routeplanner.route.RoadMode
+import com.mg4.routeplanner.route.RoadModeSupport
 import com.mg4.routeplanner.route.RouteFetcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -9,6 +11,13 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+/** OSRM answered with a routing-level code (NoRoute/NoSegment) rather than a transport failure. */
+class OsrmRoutingException(val code: String) : IllegalStateException("OSRM $code") {
+    /** true for failures attributable to the requested road mode (KTD6 fallback trigger) */
+    val isModeFailure: Boolean get() = code == "NoRoute" || code == "NoSegment"
+}
 
 /**
  * OSRM routing (public demo server by default; FOSSGIS policy: 1 req/s).
@@ -21,21 +30,45 @@ class OsrmClient(
         com.mg4.routeplanner.data.EnvStore.KEY_OSRM_BASE_URL
     ),
     private val limiter: RateLimiter = RateLimiter.shared,
-) : RouteFetcher, MatrixFetcher {
+) : RouteFetcher, MatrixFetcher, RoadModeSupport {
     /** the limiter this client actually paces through (test-visible wiring pin) */
     internal val rateLimiter: RateLimiter get() = limiter
     private val base = baseUrl.trimEnd('/')
 
-    override suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute {
-        val url = "$base/route/v1/car/" +
+    override suspend fun route(
+        startLat: Double,
+        startLon: Double,
+        endLat: Double,
+        endLon: Double,
+        mode: RoadMode,
+    ): OsrmRoute {
+        val url = "$base/route/v1/${mode.profile}/" +
             "$startLon,$startLat;$endLon,$endLat" +
-            "?overview=full&geometries=polyline6&steps=true&annotations=false"
+            "?overview=full&geometries=polyline6&steps=true&annotations=false" +
+            (mode.exclude?.let { "&exclude=$it" } ?: "")
         limiter.acquire()
-        val resp = net.getJson(url, OsrmResponse.serializer())
-        if (resp.code != "Ok" || resp.routes.isEmpty()) {
-            throw IllegalStateException("OSRM error: ${resp.code} ${resp.message.orEmpty()}")
+        val resp = try {
+            net.getJson(url, OsrmResponse.serializer())
+        } catch (e: NetClient.HttpStatusException) {
+            throw routingExceptionForBody(e.body) ?: e
         }
-        return resp.routes.first()
+        if (resp.code == "Ok" && resp.routes.isNotEmpty()) {
+            return resp.routes.first()
+        }
+        throw routingException(resp.code, resp.message.orEmpty()) ?:
+            IllegalStateException("OSRM error: ${resp.code} ${resp.message.orEmpty()}")
+    }
+
+    private fun routingException(code: String, message: String = ""): OsrmRoutingException? =
+        OsrmRoutingException(code).takeIf { it.isModeFailure }
+
+    private fun routingExceptionForBody(body: String): OsrmRoutingException? {
+        val code = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(body)
+                .let { it as? kotlinx.serialization.json.JsonObject }
+                ?.get("code")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+        }.getOrNull() ?: return null
+        return routingException(code)
     }
 
     /**
@@ -45,6 +78,7 @@ class OsrmClient(
     override suspend fun table(
         sources: List<Pair<Double, Double>>,
         destinations: List<Pair<Double, Double>>,
+        mode: RoadMode,
     ): OsrmMatrix {
         require(sources.isNotEmpty() && destinations.isNotEmpty()) {
             "OSRM table needs at least one source and one destination"
@@ -58,8 +92,9 @@ class OsrmClient(
         }
         val sourceIds = sources.indices.joinToString(";")
         val destinationIds = destinations.indices.joinToString(";") { (it + sources.size).toString() }
-        val url = "$base/table/v1/car/$coords?annotations=distance,duration" +
-            "&sources=$sourceIds&destinations=$destinationIds"
+        val url = "$base/table/v1/${mode.profile}/$coords?annotations=distance,duration" +
+            "&sources=$sourceIds&destinations=$destinationIds" +
+            (mode.exclude?.let { "&exclude=$it" } ?: "")
         limiter.acquire()
         val resp = net.getJson(url, OsrmTableResponse.serializer())
         if (resp.code != "Ok") {
@@ -71,6 +106,32 @@ class OsrmClient(
             )
         }
         return OsrmMatrix(durationsSec = resp.durations, distancesM = resp.distances)
+    }
+
+    override suspend fun supportedModes(): Set<RoadMode> {
+        supportCache[base]?.let { return it }
+        val supported = try {
+            limiter.acquire()
+            val resp = net.getJson("$base/profiles", OsrmProfilesResponse.serializer())
+            parseProfiles(resp)
+        } catch (_: Exception) {
+            // no gateway, malformed body, timeout: the stock backend serves Both only
+            setOf(RoadMode.BOTH)
+        }
+        supportCache[base] = supported
+        return supported
+    }
+
+    companion object {
+        private val supportCache = ConcurrentHashMap<String, Set<RoadMode>>()
+
+        internal fun parseProfiles(resp: OsrmProfilesResponse): Set<RoadMode> {
+            val out = mutableSetOf(RoadMode.BOTH)
+            val car = resp.profiles["car"]
+            if (car != null && "motorway" in car.exclude) out += RoadMode.NORMAL
+            if ("highway" in resp.profiles) out += RoadMode.HIGHWAY
+            return out
+        }
     }
 }
 
