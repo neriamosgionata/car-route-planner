@@ -824,67 +824,67 @@ class RoutePlanner(
         val runTiming = PlanTiming(nowMs)
         timing = runTiming
         try {
-        currentMaxCharge = maxChargeSoc.coerceIn(0.5, 0.95)
-        currentBuffer = arrivalBufferSoc.coerceIn(0.0, 0.30)
-        currentChargerArrival = chargerArrivalSoc.coerceIn(0.0, 0.30)
-        report("Fetching route & weather…")
-        var ahead: OsrmRouteLike? = null
-        val weather = if (tempC != null) {
-            WeatherSample(tempC, headwindKmh)
-        } else {
-            // sample weather at the route midpoint; reuse this route as the first leg
-            mark("route")
-            val initial = osrm.route(startLat, startLon, endLat, endLon)
-            ahead = toRouteLike(initial)
-            val mid = GeoTools.decodePolyline(initial.geometry, 6)
-                .let { pts -> pts[pts.size / 2] }
-            mark("weather")
-            val w = try {
-                weatherClient.current(mid.first, mid.second)
-            } catch (_: Exception) {
-                null // weather down / rate-limited: plan with defaults rather than fail
+            currentMaxCharge = maxChargeSoc.coerceIn(0.5, 0.95)
+            currentBuffer = arrivalBufferSoc.coerceIn(0.0, 0.30)
+            currentChargerArrival = chargerArrivalSoc.coerceIn(0.0, 0.30)
+            report("Fetching route & weather…")
+            var ahead: OsrmRouteLike? = null
+            val weather = if (tempC != null) {
+                WeatherSample(tempC, headwindKmh)
+            } else {
+                // sample weather at the route midpoint; reuse this route as the first leg
+                mark("route")
+                val initial = osrm.route(startLat, startLon, endLat, endLon)
+                ahead = toRouteLike(initial)
+                val mid = GeoTools.decodePolyline(initial.geometry, 6)
+                    .let { pts -> pts[pts.size / 2] }
+                mark("weather")
+                val w = try {
+                    weatherClient.current(mid.first, mid.second)
+                } catch (_: Exception) {
+                    null // weather down / rate-limited: plan with defaults rather than fail
+                }
+                WeatherSample(
+                    tempC = w?.current?.temperature_2m ?: 20.0,
+                    // scalar fallback when the response carries no direction
+                    headwindKmh = w?.current?.wind_speed_10m?.times(0.5) ?: 0.0,
+                    windSpeedKmh = w?.current?.wind_speed_10m ?: 0.0,
+                    windDirectionDeg = w?.current?.wind_direction_10m,
+                )
             }
-            WeatherSample(
-                tempC = w?.current?.temperature_2m ?: 20.0,
-                // scalar fallback when the response carries no direction
-                headwindKmh = w?.current?.wind_speed_10m?.times(0.5) ?: 0.0,
-                windSpeedKmh = w?.current?.wind_speed_10m ?: 0.0,
-                windDirectionDeg = w?.current?.wind_direction_10m,
+
+            weatherCurrent = weather
+            profileCache.clear()
+            flatProfileCache.clear()
+            chargerCache.clear()
+            osrmCache.clear()
+            tableCache.clear()
+            report("Routing start → destination…")
+            if (ahead == null) mark("route")
+            val firstLeg = ahead ?: toRouteLike(osrm.route(startLat, startLon, endLat, endLon))
+            mark("prepare")
+
+            val session = PlannerSession(endLat, endLon)
+            val finalSim = session.planLeg(firstLeg, startSoc.coerceIn(0.0, 1.0), depth = 0)
+                ?: throw noChargerFailure(session.minSocSeen)
+
+            val geometry = encodePolyline(session.allPoints.map { it.latitude to it.longitude })
+            val totalMin = (session.state.driveSec + session.stops.sumOf { it.chargeMinutes * 60 }) / 60.0
+            return PlanResult(
+                startLat = startLat, startLon = startLon,
+                endLat = endLat, endLon = endLon,
+                distanceKm = session.state.cumKm,
+                durationMinutes = totalMin,
+                avgSpeedKmh = if (session.state.driveSec > 0) session.state.cumKm / (session.state.driveSec / 3600.0) else 90.0,
+                elevationGainM = session.state.gainTotal,
+                elevationLossM = session.state.lossTotal,
+                startSoc = startSoc,
+                arrivalSoc = finalSim.arrivalSoc.coerceIn(0.0, 1.0),
+                totalEnergyKwh = session.state.cumEnergy,
+                geometryPolyline6 = geometry,
+                points = session.allPoints,
+                stops = session.stops,
             )
-        }
-
-        weatherCurrent = weather
-        profileCache.clear()
-        flatProfileCache.clear()
-        chargerCache.clear()
-        osrmCache.clear()
-        tableCache.clear()
-        report("Routing start → destination…")
-        if (ahead == null) mark("route")
-        val firstLeg = ahead ?: toRouteLike(osrm.route(startLat, startLon, endLat, endLon))
-        mark("prepare")
-
-        val session = PlannerSession(endLat, endLon)
-        val finalSim = session.planLeg(firstLeg, startSoc.coerceIn(0.0, 1.0), depth = 0)
-            ?: throw noChargerFailure(session.minSocSeen)
-
-        val geometry = encodePolyline(session.allPoints.map { it.latitude to it.longitude })
-        val totalMin = (session.state.driveSec + session.stops.sumOf { it.chargeMinutes * 60 }) / 60.0
-        return PlanResult(
-            startLat = startLat, startLon = startLon,
-            endLat = endLat, endLon = endLon,
-            distanceKm = session.state.cumKm,
-            durationMinutes = totalMin,
-            avgSpeedKmh = if (session.state.driveSec > 0) session.state.cumKm / (session.state.driveSec / 3600.0) else 90.0,
-            elevationGainM = session.state.gainTotal,
-            elevationLossM = session.state.lossTotal,
-            startSoc = startSoc,
-            arrivalSoc = finalSim.arrivalSoc.coerceIn(0.0, 1.0),
-            totalEnergyKwh = session.state.cumEnergy,
-            geometryPolyline6 = geometry,
-            points = session.allPoints,
-            stops = session.stops,
-        )
         } finally {
             onTiming?.invoke(runTiming.summary(label, ocmCalls = ocm.remoteCalls))
         }

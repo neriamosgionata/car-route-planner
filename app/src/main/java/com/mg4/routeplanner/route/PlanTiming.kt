@@ -25,7 +25,7 @@ class PlanTiming(private val nowMs: () -> Long) {
         close(now)
         openStage = stage
         lastMs = now
-        stages.getOrPut(stage) { 0L }
+        if (stage !in stages) stages[stage] = 0L
     }
 
     /**
