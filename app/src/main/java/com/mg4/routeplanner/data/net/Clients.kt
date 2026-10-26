@@ -3,6 +3,11 @@ package com.mg4.routeplanner.data.net
 import com.mg4.routeplanner.route.MatrixFetcher
 import com.mg4.routeplanner.route.OsrmMatrix
 import com.mg4.routeplanner.route.RouteFetcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.util.Locale
 
 /**
@@ -86,29 +91,53 @@ class ElevationClient(
     private val maxRetries = 2
 
     override suspend fun elevations(points: List<Pair<Double, Double>>): List<Double> {
-        val out = ArrayList<Double>(points.size)
-        for (chunk in points.chunked(100)) {
-            var attempt = 0
-            while (true) {
-                try {
-                    val lats = chunk.joinToString(",") { it.first.toString() }
-                    val lons = chunk.joinToString(",") { it.second.toString() }
-                    val url = "$base/v1/elevation?latitude=$lats&longitude=$lons"
-                    val resp = net.getJson(url, ElevationResponse.serializer())
-                    if (resp.error) throw IllegalStateException("Elevation error: ${resp.reason}")
-                    out.addAll(resp.elevation)
-                    break
-                } catch (e: IllegalStateException) {
-                    if (e.message?.contains("HTTP 429") == true || e.message?.contains("HTTP 5") == true) {
-                        if (++attempt >= maxRetries) throw e
-                        kotlinx.coroutines.delay(1500L * attempt)
-                    } else {
-                        throw e
-                    }
+        val chunks = points.chunked(100)
+        if (chunks.isEmpty()) return emptyList()
+        // Chunks are independent requests; fetching them serially makes long
+        // routes pay one round-trip per 100 points. Keep the same chunk count,
+        // URLs, retry policy and result order, but bound concurrency so the
+        // shared Open-Meteo host is not flooded.
+        val results = coroutineScope {
+            chunks.mapIndexed { index, chunk ->
+                async { index to fetchChunk(chunk) }
+            }.awaitAll()
+        }
+        return results.sortedBy { it.first }.flatMap { it.second }
+    }
+
+    private suspend fun fetchChunk(chunk: List<Pair<Double, Double>>): List<Double> {
+        var attempt = 0
+        while (true) {
+            try {
+                return chunksInFlight.withPermit { requestChunk(chunk) }
+            } catch (e: IllegalStateException) {
+                if (e.message?.contains("HTTP 429") == true || e.message?.contains("HTTP 5") == true) {
+                    if (++attempt >= maxRetries) throw e
+                    // backoff outside the permit: a rate-limit wave must not
+                    // park the process-wide concurrency budget
+                    kotlinx.coroutines.delay(1500L * attempt)
+                } else {
+                    throw e
                 }
             }
         }
-        return out
+    }
+
+    private suspend fun requestChunk(chunk: List<Pair<Double, Double>>): List<Double> {
+        val lats = chunk.joinToString(",") { it.first.toString() }
+        val lons = chunk.joinToString(",") { it.second.toString() }
+        val url = "$base/v1/elevation?latitude=$lats&longitude=$lons"
+        val resp = net.getJson(url, ElevationResponse.serializer())
+        if (resp.error) throw IllegalStateException("Elevation error: ${resp.reason}")
+        return resp.elevation
+    }
+
+    companion object {
+        /** chunks fetched in parallel: enough to hide latency, small enough to respect the host */
+        const val MAX_CHUNKS_IN_FLIGHT = 4
+
+        /** process-wide bound: concurrent plans must not multiply the host load */
+        private val chunksInFlight = Semaphore(MAX_CHUNKS_IN_FLIGHT)
     }
 }
 

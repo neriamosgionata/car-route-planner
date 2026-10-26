@@ -83,6 +83,12 @@ interface ChargerFinder {
      * finders and fakes stay valid without changes.
      */
     val sourcingOutcome: ChargerSourcingOutcome get() = ChargerSourcingOutcome.OK
+
+    /**
+     * Live OCM calls this instance spent; read by the planner's timing summary
+     * so a warm-cache plan is observable. Defaults to zero for fakes.
+     */
+    val remoteCalls: Int get() = 0
 }
 
 /**

@@ -94,7 +94,7 @@ class CachedChargerFinder(
         private set
 
     /** live OCM calls attempted (throwing calls count — they spend quota) */
-    var remoteCalls = 0
+    override var remoteCalls = 0
         private set
 
     private var sawCandidates = false
