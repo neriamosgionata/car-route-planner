@@ -46,8 +46,18 @@ class ElevationClientTest {
 
     @Test
     fun `chunks requests at one hundred points and preserves order`() = runTest {
-        server.enqueue(MockResponse().setBody(elevationsBody(100, value = 1.0)))
-        server.enqueue(MockResponse().setBody(elevationsBody(1, value = 2.0)))
+        // concurrent requests make the QueueDispatcher's arrival order
+        // meaningless; answer by chunk (first latitude) instead
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                val lat = request.requestUrl!!.queryParameter("latitude")!!.split(",").first().toDouble()
+                return if (lat < 47.05) {
+                    MockResponse().setBody(elevationsBody(100, value = 1.0))
+                } else {
+                    MockResponse().setBody(elevationsBody(1, value = 2.0))
+                }
+            }
+        }
         val result = client.elevations(points(101))
         assertEquals(101, result.size)
         assertEquals(1.0, result.first(), 1e-9)
@@ -70,5 +80,49 @@ class ElevationClientTest {
         val error = runCatching { client.elevations(points(1)) }.exceptionOrNull()
         assertTrue(error is IllegalStateException)
         assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `fetches chunks concurrently with a bound of four`() = runTest {
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val maxInFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                val now = inFlight.incrementAndGet()
+                maxInFlight.updateAndGet { maxOf(it, now) }
+                try {
+                    Thread.sleep(120)
+                    return MockResponse().setBody(elevationsBody(100))
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            }
+        }
+
+        val result = client.elevations(points(600))
+
+        assertEquals(600, result.size)
+        assertEquals(6, server.requestCount)
+        assertTrue("max in flight ${maxInFlight.get()}", maxInFlight.get() > 1)
+        assertTrue("max in flight ${maxInFlight.get()}", maxInFlight.get() <= 4)
+    }
+
+    @Test
+    fun `reassembles out-of-order chunk responses by index`() = runTest {
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                val lat = request.requestUrl!!.queryParameter("latitude")!!.split(",").first().toDouble()
+                val index = kotlin.math.round((lat - 47.0) / 0.001).toInt() / 100
+                if (index == 0) Thread.sleep(250) // let later chunks answer first
+                return MockResponse().setBody(elevationsBody(100, value = index.toDouble()))
+            }
+        }
+
+        val result = client.elevations(points(300))
+
+        assertEquals(300, result.size)
+        assertEquals(0.0, result[0], 1e-9)
+        assertEquals(1.0, result[100], 1e-9)
+        assertEquals(2.0, result[200], 1e-9)
     }
 }
