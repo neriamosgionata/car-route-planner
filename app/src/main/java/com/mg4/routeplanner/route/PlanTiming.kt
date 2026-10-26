@@ -28,17 +28,22 @@ class PlanTiming(private val nowMs: () -> Long) {
         if (stage !in stages) stages[stage] = 0L
     }
 
+    /** Freezes the first rendered summary so a second call cannot inflate the total. */
+    private var rendered: String? = null
+
     /**
      * Closes the open stage and renders one line for the debug log and tests:
      * `plan-timing tag=<tag> total=<n>ms <stage>=<n>ms… unattributed=<n>ms ocm=<n>`.
      */
     fun summary(tag: String, endMs: Long = nowMs(), ocmCalls: Int = 0): String {
+        rendered?.let { return it }
         close(endMs)
         val total = (endMs - startMs).coerceAtLeast(0L)
         val attributed = stages.values.sum()
         val unattributed = (total - attributed).coerceAtLeast(0L)
         val body = stages.entries.joinToString(" ") { (stage, ms) -> "$stage=${ms}ms" }
         return "plan-timing tag=$tag total=${total}ms $body unattributed=${unattributed}ms ocm=$ocmCalls"
+            .also { rendered = it }
     }
 
     private fun close(nowMs: Long) {

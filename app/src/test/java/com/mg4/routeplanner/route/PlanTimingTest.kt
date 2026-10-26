@@ -58,8 +58,10 @@ class PlanTimingTest {
         now = 15; timing.mark("source")
         now = 35; timing.mark("rank")
 
-        val once = timing.summary(tag = "plan", endMs = 40)
-        val twice = timing.summary(tag = "plan", endMs = 40)
+        val once = timing.summary(tag = "plan")
+        now = 80
+        val twice = timing.summary(tag = "plan")
         assertEquals(once, twice)
+        assertTrue(once, once.contains("total=35ms"))
     }
 }

@@ -971,9 +971,36 @@ class RoutePlannerTest {
             onTiming = { summaries += it },
         )
 
-        runCatching { p.planSimple(47.0, 48.35, startSoc = 0.2) }
+        val error = runCatching { p.planSimple(47.0, 48.35, startSoc = 0.2) }.exceptionOrNull()
 
+        assertTrue("plan should have failed", error != null)
         assertEquals(1, summaries.size)
         assertTrue(summaries.single(), summaries.single().startsWith("plan-timing tag=plan"))
+    }
+
+    @Test
+    fun `a replan carries its tag and the run's OCM count`() = runTest {
+        var now = 0L
+        val summaries = mutableListOf<String>()
+        val finder = object : ChargerFinder by FakeChargerFinder(emptyList()) {
+            override val remoteCalls: Int = 7
+        }
+        val p = RoutePlanner(
+            vehicle = vehicle,
+            calibration = FakeCalibration(),
+            osrm = FakeRouteFetcher(),
+            elevation = FakeElevationFetcher(),
+            weatherClient = com.mg4.routeplanner.FakeWeatherFetcher(),
+            ocm = finder,
+            nowMs = { now },
+            label = "replan",
+            onTiming = { summaries += it },
+        )
+
+        p.planSimple(47.0, 48.35)
+
+        val line = summaries.single()
+        assertTrue(line, line.startsWith("plan-timing tag=replan"))
+        assertTrue(line, line.contains("ocm=7"))
     }
 }

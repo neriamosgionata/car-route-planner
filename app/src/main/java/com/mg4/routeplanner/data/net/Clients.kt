@@ -97,10 +97,9 @@ class ElevationClient(
         // routes pay one round-trip per 100 points. Keep the same chunk count,
         // URLs, retry policy and result order, but bound concurrency so the
         // shared Open-Meteo host is not flooded.
-        val gate = Semaphore(MAX_CHUNKS_IN_FLIGHT)
         val results = coroutineScope {
             chunks.mapIndexed { index, chunk ->
-                async { index to gate.withPermit { fetchChunk(chunk) } }
+                async { index to chunksInFlight.withPermit { fetchChunk(chunk) } }
             }.awaitAll()
         }
         return results.sortedBy { it.first }.flatMap { it.second }
@@ -130,6 +129,9 @@ class ElevationClient(
     companion object {
         /** chunks fetched in parallel: enough to hide latency, small enough to respect the host */
         const val MAX_CHUNKS_IN_FLIGHT = 4
+
+        /** process-wide bound: concurrent plans must not multiply the host load */
+        private val chunksInFlight = Semaphore(MAX_CHUNKS_IN_FLIGHT)
     }
 }
 
