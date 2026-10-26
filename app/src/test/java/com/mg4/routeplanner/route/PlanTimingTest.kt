@@ -51,6 +51,25 @@ class PlanTimingTest {
     }
 
     @Test
+    fun `nested overlays are reported without changing unattributed time`() {
+        var now = 0L
+        val timing = PlanTiming { now }
+        now = 10; timing.mark("simulate")
+        now = 50
+        val value = timing.overlay("elevation-fetch") {
+            now = 90
+            42
+        }
+        now = 120; timing.mark("source")
+
+        val line = timing.summary(tag = "plan", endMs = 120)
+        assertEquals(42, value)
+        assertTrue(line, line.contains("simulate=110ms"))
+        assertTrue(line, line.contains("elevation-fetch*=40ms"))
+        assertTrue(line, line.contains("unattributed=10ms"))
+    }
+
+    @Test
     fun `a summary is stable no matter how often the clock is read`() {
         var now = 0L
         val timing = PlanTiming { now }

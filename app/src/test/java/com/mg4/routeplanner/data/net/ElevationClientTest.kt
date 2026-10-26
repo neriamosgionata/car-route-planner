@@ -83,6 +83,30 @@ class ElevationClientTest {
     }
 
     @Test
+    fun `a 429 on one chunk retries while siblings succeed`() = runTest {
+        val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+        server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+            override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                val lat = request.requestUrl!!.queryParameter("latitude")!!.split(",").first().toDouble()
+                val index = kotlin.math.round((lat - 47.0) / 0.001).toInt() / 100
+                return if (index == 1 && attempts.incrementAndGet() == 1) {
+                    MockResponse().setResponseCode(429)
+                } else {
+                    MockResponse().setBody(elevationsBody(100, value = index.toDouble()))
+                }
+            }
+        }
+
+        val result = client.elevations(points(300))
+
+        assertEquals(300, result.size)
+        assertEquals(0.0, result[0], 1e-9)
+        assertEquals(1.0, result[100], 1e-9)
+        assertEquals(2.0, result[200], 1e-9)
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
     fun `fetches chunks concurrently with a bound of four`() = runTest {
         val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
         val maxInFlight = java.util.concurrent.atomic.AtomicInteger(0)

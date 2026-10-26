@@ -3,11 +3,12 @@ package com.mg4.routeplanner.route
 /**
  * Ordered stage timing for one planner run (R1/R3).
  *
- * Every [mark] closes the interval opened by the previous mark, so the ledger
- * needs no overlap model: the planner evaluates stages sequentially. Repeated
- * keys aggregate, and [summary] reports the total from construction to the end,
- * the stages in first-seen order, the unattributed remainder, and the OCM call
- * count for the run.
+ * Stages are opened by [mark] and closed by the next mark, so the planner bills
+ * each interval to the work that opened it. Work that nests inside a stage
+ * (elevation fetch, profile build) is recorded with [overlay] as a nested
+ * duration: it is reported on the same line, but it is a subset of the parent
+ * stage and never counts twice, so `unattributed` stays "total minus the
+ * top-level stages".
  *
  * Pure by design: the clock is injected so JVM tests can pin exact durations
  * (`RateLimiter` precedent).
@@ -16,6 +17,7 @@ class PlanTiming(private val nowMs: () -> Long) {
 
     private val startMs = nowMs()
     private val stages = LinkedHashMap<String, Long>()
+    private val nested = LinkedHashMap<String, Long>()
     private var lastMs = startMs
     private var openStage: String? = null
 
@@ -28,12 +30,33 @@ class PlanTiming(private val nowMs: () -> Long) {
         if (stage !in stages) stages[stage] = 0L
     }
 
+    /** Measures [block] as a nested overlay of the currently open stage. */
+    fun <T> overlay(stage: String, block: () -> T): T {
+        val start = nowMs()
+        try {
+            return block()
+        } finally {
+            nested[stage] = (nested[stage] ?: 0L) + (nowMs() - start).coerceAtLeast(0L)
+        }
+    }
+
+    /** Suspending variant of [overlay] for network work. */
+    suspend fun <T> overlaySuspend(stage: String, block: suspend () -> T): T {
+        val start = nowMs()
+        try {
+            return block()
+        } finally {
+            nested[stage] = (nested[stage] ?: 0L) + (nowMs() - start).coerceAtLeast(0L)
+        }
+    }
+
     /** Freezes the first rendered summary so a second call cannot inflate the total. */
     private var rendered: String? = null
 
     /**
      * Closes the open stage and renders one line for the debug log and tests:
      * `plan-timing tag=<tag> total=<n>ms <stage>=<n>ms… unattributed=<n>ms ocm=<n>`.
+     * Nested entries carry a `*` suffix and are subsets of their parent stage.
      */
     fun summary(tag: String, endMs: Long = nowMs(), ocmCalls: Int = 0): String {
         rendered?.let { return it }
@@ -41,7 +64,9 @@ class PlanTiming(private val nowMs: () -> Long) {
         val total = (endMs - startMs).coerceAtLeast(0L)
         val attributed = stages.values.sum()
         val unattributed = (total - attributed).coerceAtLeast(0L)
-        val body = stages.entries.joinToString(" ") { (stage, ms) -> "$stage=${ms}ms" }
+        val topLevel = stages.entries.joinToString(" ") { (stage, ms) -> "$stage=${ms}ms" }
+        val nestedBody = nested.entries.joinToString(" ") { (stage, ms) -> "$stage*=${ms}ms" }
+        val body = listOf(topLevel, nestedBody).filter { it.isNotEmpty() }.joinToString(" ")
         return "plan-timing tag=$tag total=${total}ms $body unattributed=${unattributed}ms ocm=$ocmCalls"
             .also { rendered = it }
     }

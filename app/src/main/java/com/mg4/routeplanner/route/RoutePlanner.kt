@@ -176,6 +176,12 @@ class RoutePlanner(
         timing?.mark(stage)
     }
 
+    private fun <T> overlay(stage: String, block: () -> T): T =
+        timing?.overlay(stage, block) ?: block()
+
+    private suspend fun <T> overlaySuspend(stage: String, block: suspend () -> T): T =
+        timing?.overlaySuspend(stage, block) ?: block()
+
     private fun report(stage: String) {
         onProgress?.invoke(stage)
     }
@@ -290,9 +296,9 @@ class RoutePlanner(
 
         suspend fun planLeg(route: OsrmRouteLike, startSoc: Double, depth: Int): SimResult? {
             if (depth > 20 || ++attempts > 60) return null
+            mark("simulate")
             report("Simulating battery drain…")
             val sim = simulate(route, startSoc)
-            mark("simulate")
             if (sim.lowSoc < minSocSeen) minSocSeen = sim.lowSoc
             val appended = appendSamples(
                 allPoints, sim.profile.samples, sim.socAt, sim.profile.cumKmAt, state.cumKm,
@@ -370,13 +376,13 @@ class RoutePlanner(
             search: LegSearchState,
         ): Candidate? {
             val ranked = search.ranked ?: run {
+                mark("source")
                 report("Searching chargers near the route…")
                 var probes = collectChargers(sim, maxRadius = 20.0, failed = failedChargers)
                 if (probes.isEmpty()) {
                     report("Widening charger search to 40 km…")
                     probes = collectChargers(sim, maxRadius = 40.0, focused = true, failed = failedChargers)
                 }
-                mark("source")
                 android.util.Log.d(
                     "Planner",
                     "chooseStop: ${probes.size} candidates, leg=${route.distanceM / 1000.0}km, " +
@@ -384,18 +390,18 @@ class RoutePlanner(
                         "lowSoc=${String.format(java.util.Locale.US, "%.2f", sim.lowSoc)}"
                 )
                 if (probes.isEmpty()) return null
+                mark("rank")
                 report("Ranking chargers…")
                 var stage1 = probes
                     .mapNotNull { estimateCandidate(it, sim) }
                     .sortedWith(stage1Order)
-                mark("rank")
                 if (stage1.isEmpty()) return null
                 // the table prefilter pays off only past a batch; small pools keep
                 // the direct shortlist route call shape
                 val table = matrix
                 if (stage1.size > STAGE2_BATCH_SIZE && table != null) {
-                    stage1 = refineWithTable(table, stage1, sim) ?: stage1
                     mark("table")
+                    stage1 = refineWithTable(table, stage1, sim) ?: stage1
                 }
                 search.ranked = stage1
                 stage1
@@ -639,8 +645,8 @@ class RoutePlanner(
             // geometry is touched so a dead winner can be re-picked cleanly
             report("Verifying detour on real terrain…")
             val realLegA = legProfile(chosen.legA)
-            val simAReal = simulateProfile(realLegA, chosen.departureSoc, usableKwh, thresholdSoc)
             mark("detour-eval")
+            val simAReal = simulateProfile(realLegA, chosen.departureSoc, usableKwh, thresholdSoc)
             if (simAReal.arrivalSoc < REAL_ARRIVAL_FLOOR) {
                 restoreState(frame)
                 return CommitOutcome.WinnerUnreachable
@@ -656,8 +662,8 @@ class RoutePlanner(
                 },
             )
 
-            val realLegB = onwardLeg(chosen.charger, endLat, endLon)
             mark("onward")
+            val realLegB = onwardLeg(chosen.charger, endLat, endLon)
             // detour = real path (dep -> charger -> dest) minus the original
             // route REMAINING from the departure point (not the whole leg)
             val remainingOrigM = route.distanceM - sim.profile.cumKmAt[dep] * 1000.0
@@ -833,17 +839,17 @@ class RoutePlanner(
                 WeatherSample(tempC, headwindKmh)
             } else {
                 // sample weather at the route midpoint; reuse this route as the first leg
-                val initial = osrm.route(startLat, startLon, endLat, endLon)
                 mark("route")
+                val initial = osrm.route(startLat, startLon, endLat, endLon)
                 ahead = toRouteLike(initial)
                 val mid = GeoTools.decodePolyline(initial.geometry, 6)
                     .let { pts -> pts[pts.size / 2] }
+                mark("weather")
                 val w = try {
                     weatherClient.current(mid.first, mid.second)
                 } catch (_: Exception) {
                     null // weather down / rate-limited: plan with defaults rather than fail
                 }
-                mark("weather")
                 WeatherSample(
                     tempC = w?.current?.temperature_2m ?: 20.0,
                     // scalar fallback when the response carries no direction
@@ -853,6 +859,7 @@ class RoutePlanner(
                 )
             }
 
+            mark("prepare")
             weatherCurrent = weather
             profileCache.clear()
             flatProfileCache.clear()
@@ -860,9 +867,12 @@ class RoutePlanner(
             osrmCache.clear()
             tableCache.clear()
             report("Routing start → destination…")
-            mark("prepare")
-            val firstLeg = ahead ?: toRouteLike(osrm.route(startLat, startLon, endLat, endLon))
-            if (ahead == null) mark("route")
+            val firstLeg = if (ahead != null) {
+                ahead
+            } else {
+                mark("route")
+                toRouteLike(osrm.route(startLat, startLon, endLat, endLon))
+            }
 
             val session = PlannerSession(endLat, endLon)
             val finalSim = session.planLeg(firstLeg, startSoc.coerceIn(0.0, 1.0), depth = 0)
@@ -967,8 +977,9 @@ class RoutePlanner(
         aheadLegDistM: Double,
     ): Candidate {
         val dep = sim.profile.samples[probe.departureIndex]
-        val legA = cachedRoute(dep.lat, dep.lon, probe.charger.latitude, probe.charger.longitude)
         mark("stage2-net")
+        val legA = cachedRoute(dep.lat, dep.lon, probe.charger.latitude, probe.charger.longitude)
+        mark("stage2-eval")
         val simA = simulateProfile(flatProfile(legA), probe.departureSoc, usableKwh, thresholdSoc)
         if (simA.arrivalSoc < REAL_ARRIVAL_FLOOR) {
             android.util.Log.d(
@@ -1000,7 +1011,6 @@ class RoutePlanner(
         val plan = finalizeTarget(simA.arrivalSoc, socDropB, probe.charger.powerKw)
         val arrivalSec = legA.durationSec + plan.chargeMinutes * 60 + legB.durationSec
         val detourKm = (legA.distanceM + legB.distanceM) / 1000.0 - remainingOrigM / 1000.0
-        mark("stage2-eval")
         return Candidate(
             charger = probe.charger,
             departureIndex = probe.departureIndex,
@@ -1071,58 +1081,60 @@ class RoutePlanner(
             throw IllegalStateException("Route too short or could not be resolved.")
         }
         val samplesRaw = decimate(coords, stepMeters = 400.0)
-        val elevations = try {
-            val e = elevation.elevations(samplesRaw)
-            if (e.size != samplesRaw.size) {
-                throw IllegalStateException("elevation count mismatch")
+        val elevations = overlaySuspend("elevation-fetch") {
+            try {
+                val e = elevation.elevations(samplesRaw)
+                if (e.size != samplesRaw.size) {
+                    throw IllegalStateException("elevation count mismatch")
+                }
+                e
+            } catch (e: CancellationException) {
+                throw e // cancellation must not degrade into a flat-terrain plan
+            } catch (_: Exception) {
+                // service down / rate-limited: plan on flat terrain rather than fail
+                List(samplesRaw.size) { 0.0 }
             }
-            e
-        } catch (e: CancellationException) {
-            throw e // cancellation must not degrade into a flat-terrain plan
-        } catch (_: Exception) {
-            // service down / rate-limited: plan on flat terrain rather than fail
-            List(samplesRaw.size) { 0.0 }
         }
-        mark("elevation-fetch")
         // DEM noise fabricates climb and regen: gain/loss accumulate on the
         // filtered profile (R7). Flat fallback stays flat; cache key unchanged.
-        val filteredElevations = filterElevations(elevations)
-        val samples = samplesRaw.mapIndexed { i, (lat, lon) -> LegSample(lat, lon, filteredElevations[i]) }
-        val totalKm = route.distanceM / 1000.0
-        val avgSpeed = if (route.durationSec > 0) totalKm / (route.durationSec / 3600.0) else 90.0
-        // per-segment speeds from the route steps; route-average fallback (R6)
-        val speeds = segmentSpeeds(samplesRaw, route.steps, totalKm, avgSpeed)
+        val profile = overlay("profile-build") {
+            val filteredElevations = filterElevations(elevations)
+            val samples = samplesRaw.mapIndexed { i, (lat, lon) -> LegSample(lat, lon, filteredElevations[i]) }
+            val totalKm = route.distanceM / 1000.0
+            val avgSpeed = if (route.durationSec > 0) totalKm / (route.durationSec / 3600.0) else 90.0
+            // per-segment speeds from the route steps; route-average fallback (R6)
+            val speeds = segmentSpeeds(samplesRaw, route.steps, totalKm, avgSpeed)
 
-        val n = samples.size
-        val energyAt = DoubleArray(n)
-        val gainAt = DoubleArray(n)
-        val lossAt = DoubleArray(n)
-        val cumKmAt = DoubleArray(n)
-        var prevElev = samples.first().elev
-        for (i in 1 until n) {
-            val stepKm = GeoTools.distanceKm(
-                samples[i - 1].lat, samples[i - 1].lon,
-                samples[i].lat, samples[i].lon,
-            )
-            cumKmAt[i] = cumKmAt[i - 1] + stepKm
-            val elev = samples[i].elev
-            val g = max(0.0, elev - prevElev)
-            val l = max(0.0, prevElev - elev)
-            val wind = windFor(
-                samples[i - 1].lat, samples[i - 1].lon,
-                samples[i].lat, samples[i].lon,
-            )
-            val e = model.energyKwh(
-                stepKm, speeds[i], g, l,
-                weatherCurrent.tempC, wind.headwindKmh, wind.crosswindKmh,
-            )
-            energyAt[i] = energyAt[i - 1] + e
-            gainAt[i] = gainAt[i - 1] + g
-            lossAt[i] = lossAt[i - 1] + l
-            prevElev = elev
+            val n = samples.size
+            val energyAt = DoubleArray(n)
+            val gainAt = DoubleArray(n)
+            val lossAt = DoubleArray(n)
+            val cumKmAt = DoubleArray(n)
+            var prevElev = samples.first().elev
+            for (i in 1 until n) {
+                val stepKm = GeoTools.distanceKm(
+                    samples[i - 1].lat, samples[i - 1].lon,
+                    samples[i].lat, samples[i].lon,
+                )
+                cumKmAt[i] = cumKmAt[i - 1] + stepKm
+                val elev = samples[i].elev
+                val g = max(0.0, elev - prevElev)
+                val l = max(0.0, prevElev - elev)
+                val wind = windFor(
+                    samples[i - 1].lat, samples[i - 1].lon,
+                    samples[i].lat, samples[i].lon,
+                )
+                val e = model.energyKwh(
+                    stepKm, speeds[i], g, l,
+                    weatherCurrent.tempC, wind.headwindKmh, wind.crosswindKmh,
+                )
+                energyAt[i] = energyAt[i - 1] + e
+                gainAt[i] = gainAt[i - 1] + g
+                lossAt[i] = lossAt[i - 1] + l
+                prevElev = elev
+            }
+            LegProfile(samples, energyAt, gainAt, lossAt, cumKmAt, avgSpeed)
         }
-        val profile = LegProfile(samples, energyAt, gainAt, lossAt, cumKmAt, avgSpeed)
-        mark("profile-build")
         if (profileCache.size < 128) profileCache[route.geometry] = profile
         return profile
     }

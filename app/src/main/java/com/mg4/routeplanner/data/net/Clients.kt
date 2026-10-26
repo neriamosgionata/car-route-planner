@@ -99,7 +99,7 @@ class ElevationClient(
         // shared Open-Meteo host is not flooded.
         val results = coroutineScope {
             chunks.mapIndexed { index, chunk ->
-                async { index to chunksInFlight.withPermit { fetchChunk(chunk) } }
+                async { index to fetchChunk(chunk) }
             }.awaitAll()
         }
         return results.sortedBy { it.first }.flatMap { it.second }
@@ -109,21 +109,27 @@ class ElevationClient(
         var attempt = 0
         while (true) {
             try {
-                val lats = chunk.joinToString(",") { it.first.toString() }
-                val lons = chunk.joinToString(",") { it.second.toString() }
-                val url = "$base/v1/elevation?latitude=$lats&longitude=$lons"
-                val resp = net.getJson(url, ElevationResponse.serializer())
-                if (resp.error) throw IllegalStateException("Elevation error: ${resp.reason}")
-                return resp.elevation
+                return chunksInFlight.withPermit { requestChunk(chunk) }
             } catch (e: IllegalStateException) {
                 if (e.message?.contains("HTTP 429") == true || e.message?.contains("HTTP 5") == true) {
                     if (++attempt >= maxRetries) throw e
+                    // backoff outside the permit: a rate-limit wave must not
+                    // park the process-wide concurrency budget
                     kotlinx.coroutines.delay(1500L * attempt)
                 } else {
                     throw e
                 }
             }
         }
+    }
+
+    private suspend fun requestChunk(chunk: List<Pair<Double, Double>>): List<Double> {
+        val lats = chunk.joinToString(",") { it.first.toString() }
+        val lons = chunk.joinToString(",") { it.second.toString() }
+        val url = "$base/v1/elevation?latitude=$lats&longitude=$lons"
+        val resp = net.getJson(url, ElevationResponse.serializer())
+        if (resp.error) throw IllegalStateException("Elevation error: ${resp.reason}")
+        return resp.elevation
     }
 
     companion object {

@@ -637,7 +637,18 @@ class RoutePlannerTest {
         val routes = FakeRouteFetcher().apply {
             onCall = { n -> if (n == 2) job?.cancel() }
         }
-        val (p, _) = planner(routes = routes, chargers = chargers)
+        val summaries = mutableListOf<String>()
+        var now = 0L
+        val p = RoutePlanner(
+            vehicle = vehicle,
+            calibration = FakeCalibration(),
+            osrm = routes,
+            elevation = FakeElevationFetcher(),
+            weatherClient = com.mg4.routeplanner.FakeWeatherFetcher(),
+            ocm = FakeChargerFinder(chargers),
+            nowMs = { now },
+            onTiming = { summaries += it },
+        )
         var result: PlanResult? = null
 
         job = launch { result = p.planSimple(47.0, 51.047) }
@@ -647,6 +658,8 @@ class RoutePlannerTest {
         assertEquals("calls=${routes.calls}", 1 + STAGE2_BATCH_SIZE, routes.calls.size)
         assertTrue("job not cancelled", job?.isCancelled == true)
         assertNull(result)
+        assertEquals(1, summaries.size)
+        assertTrue(summaries.single(), summaries.single().startsWith("plan-timing tag=plan"))
     }
 
     @Test
@@ -935,10 +948,11 @@ class RoutePlannerTest {
     fun `a plan emits one timing summary through the sink`() = runTest {
         var now = 0L
         val summaries = mutableListOf<String>()
+        val routes = FakeRouteFetcher().apply { onCall = { now += 1_000 } }
         val p = RoutePlanner(
             vehicle = vehicle,
             calibration = FakeCalibration(),
-            osrm = FakeRouteFetcher(),
+            osrm = routes,
             elevation = FakeElevationFetcher(),
             weatherClient = com.mg4.routeplanner.FakeWeatherFetcher(),
             ocm = FakeChargerFinder(emptyList()),
@@ -951,7 +965,7 @@ class RoutePlannerTest {
         assertEquals(1, summaries.size)
         val line = summaries.single()
         assertTrue(line, line.startsWith("plan-timing tag=plan"))
-        assertTrue(line, line.contains("route="))
+        assertTrue(line, line.contains("route=1000ms"))
         assertTrue(line, line.contains("simulate="))
         assertTrue(line, line.contains("ocm=0"))
     }
