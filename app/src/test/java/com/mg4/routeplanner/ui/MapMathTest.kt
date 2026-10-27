@@ -200,6 +200,30 @@ class MapMathTest {
     }
 
     @Test
+    fun `rejoining re-arms the trigger for the next departure`() {
+        val trigger = DeviationTrigger()
+        repeat(3) { trigger.update(offRoute = true, moving = true) }
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(false, trigger.update(offRoute = false, moving = true))
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(true, trigger.update(offRoute = true, moving = true))
+    }
+
+    @Test
+    fun `nearest projection clamps to segment endpoints`() {
+        val pts = listOf(
+            routePoint(lat = 47.0, lon = 8.0, cumulativeKm = 0.0, soc = 1.0),
+            routePoint(lat = 47.1, lon = 8.0, cumulativeKm = 11.1, soc = 0.9),
+        )
+        val before = nearestRoutePoint(pts, 46.9, 8.0)!!
+        assertEquals(47.0, before.first, 1e-9)
+        val after = nearestRoutePoint(pts, 47.2, 8.0)!!
+        assertEquals(47.1, after.first, 1e-9)
+        assertEquals(0.0, distanceToRouteMeters(pts, 47.05, 8.0)!!, 1e-6)
+    }
+
+    @Test
     fun `predicted soc comes from the nearest route point`() {
         val pts = listOf(
             routePoint(lat = 47.0, lon = 8.0, cumulativeKm = 0.0, soc = 0.9),

@@ -205,7 +205,10 @@ internal class DeviationTrigger(
 
     fun update(offRoute: Boolean, moving: Boolean): Boolean {
         if (!offRoute || !moving) {
+            // rejoin or standstill re-arms: the next sustained departure
+            // fires again, including after a successful or failed re-plan
             count = 0
+            fired = false
             return false
         }
         count++

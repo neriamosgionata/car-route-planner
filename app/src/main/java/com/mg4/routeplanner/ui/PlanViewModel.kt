@@ -15,6 +15,7 @@ import com.mg4.routeplanner.data.net.OsrmClient
 import com.mg4.routeplanner.data.net.WeatherClient
 import com.mg4.routeplanner.location.hasFineLocation
 import com.mg4.routeplanner.NavReplanStatus
+import com.mg4.routeplanner.sanitizedReplanError
 import com.mg4.routeplanner.route.PlanResult
 import com.mg4.routeplanner.route.RoutePlanner
 import kotlinx.coroutines.Dispatchers
@@ -157,10 +158,19 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
      *  false→true edge, resets the trip anchor and starts live projection.
      *  The UI polls RouteState.navigating (car app can also flip it). */
     fun startNavigation() {
+        RouteState.navTripId++
         RouteState.navigating = true
+        RouteState.clearPlanFrame()
         RouteState.navReplanStatus = NavReplanStatus.IDLE
         RouteState.navReplanError = null
         if (hasFineLocation()) {
+            com.mg4.routeplanner.location.NavLocationService.start(getApplication())
+        }
+    }
+
+    /** Late permission grant while navigating: start GPS tracking now. */
+    fun onLocationPermissionGranted() {
+        if (RouteState.navigating && hasFineLocation()) {
             com.mg4.routeplanner.location.NavLocationService.start(getApplication())
         }
     }
@@ -175,12 +185,13 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
      * it works with or without a dongle.
      */
     fun requestDeviationReplan(lat: Double, lon: Double) {
-        val s = _state.value
         val active = RouteState.plan ?: return
-        if (!RouteState.navigating || RouteState.replanInFlight) return
-        RouteState.replanInFlight = true
+        if (!RouteState.navigating) return
+        if (!RouteState.replanInFlight.compareAndSet(false, true)) return
         RouteState.navReplanStatus = NavReplanStatus.ACTIVE
         RouteState.navReplanError = null
+        val capturedTrip = RouteState.navTripId
+        val s = _state.value
         viewModelScope.launch {
             try {
                 val socFraction = com.mg4.routeplanner.obd.ObdState.liveSocFraction()
@@ -207,10 +218,14 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                         chargerArrivalSoc = RouteState.chargerArrivalSoc,
                     )
                 }
-                if (RouteState.navigating && RouteState.plan?.points === active.points) {
+                if (RouteState.navigating && RouteState.navTripId == capturedTrip &&
+                    RouteState.plan?.points === active.points
+                ) {
                     RouteState.plan = result
-                    RouteState.planKmOffset = com.mg4.routeplanner.obd.ObdState.tripKmDriven
-                    RouteState.planAnchorSoc = socFraction * 100.0 // percent, like the trip anchor
+                    RouteState.rebasePlanFrame(
+                        com.mg4.routeplanner.obd.ObdState.tripKmDriven,
+                        socFraction * 100.0, // percent, like the trip anchor
+                    )
                     RouteState.navReplanStatus = NavReplanStatus.IDLE
                     RouteState.navReplanError = null
                 }
@@ -218,9 +233,12 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: Exception) {
                 RouteState.navReplanStatus = NavReplanStatus.FAILED
-                RouteState.navReplanError = e.message?.take(80)
+                RouteState.navReplanError = sanitizedReplanError(e)
             } finally {
-                RouteState.replanInFlight = false
+                RouteState.replanInFlight.set(false)
+                if (RouteState.navReplanStatus == NavReplanStatus.ACTIVE) {
+                    RouteState.navReplanStatus = NavReplanStatus.IDLE
+                }
             }
         }
     }

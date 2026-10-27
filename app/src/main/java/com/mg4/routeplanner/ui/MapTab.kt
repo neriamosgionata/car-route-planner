@@ -285,6 +285,7 @@ fun MapTab(vm: PlanViewModel) {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
+            vm.onLocationPermissionGranted()
             locateMe()
             if (applyAfterPermission) {
                 applyMyLocationToPick()
@@ -1619,7 +1620,10 @@ private fun SoCBadge(soc: Double) {
 private fun NavDrivingCard(plan: PlanResult, paused: Boolean, tick: Int) {
     val context = LocalContext.current
     val timeFormat = remember { android.text.format.DateFormat.getTimeFormat(context) }
-    val drivenKm = com.mg4.routeplanner.obd.ObdState.tripKmDriven
+    // plan-frame kilometres: a swapped plan restarts at zero — index it from
+    // the swap offset, not the trip odometer
+    val drivenKm = (com.mg4.routeplanner.obd.ObdState.tripKmDriven - com.mg4.routeplanner.RouteState.planKmOffset)
+        .coerceAtLeast(0.0)
     val remainingKm = (plan.distanceKm - drivenKm).coerceAtLeast(0.0)
     val remainingMin = if (plan.distanceKm > 0) {
         plan.durationMinutes * remainingKm / plan.distanceKm

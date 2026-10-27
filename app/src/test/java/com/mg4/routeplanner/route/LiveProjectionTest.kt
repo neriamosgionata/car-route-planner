@@ -219,6 +219,24 @@ class LiveProjectionTest {
     }
 
     @Test
+    fun `factor shifts history by the plan offset`() {
+        val freshHistory = listOf(ObdState.SocSample(20.0, 84.0))
+        val fresh = LiveProjection.liveFactor(plan(), 100.0, 0.0, 25.0, 80.0, freshHistory)!!
+        // same trip in trip-frame kilometres after a swap at 100 km
+        val tripHistory = listOf(ObdState.SocSample(120.0, 84.0))
+        val shifted = LiveProjection.liveFactor(
+            plan(), 100.0, 0.0, 125.0, 80.0, tripHistory, kmOffset = 100.0,
+        )!!
+        assertEquals(fresh, shifted, 1e-9)
+        // pre-swap samples shift below zero and are ignored: trip-wide factor
+        val preSwap = listOf(ObdState.SocSample(90.0, 90.0))
+        val noWindow = LiveProjection.liveFactor(
+            plan(), 100.0, 0.0, 125.0, 80.0, preSwap, kmOffset = 100.0,
+        )!!
+        assertEquals(0.8888888888888888, noWindow, 1e-9)
+    }
+
+    @Test
     fun `project falls back to the plan speed and floors it at 30`() {
         val planSpeed = LiveProjection.project(
             plan(), vehicle, cal,

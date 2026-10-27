@@ -51,8 +51,11 @@ object RouteState {
     var navReplanError: String? = null
 
     /** true while any re-plan (energy or deviation) is running */
+    val replanInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    /** trip id bumped on every navigation start; stale re-plans never commit */
     @Volatile
-    var replanInFlight: Boolean = false
+    var navTripId: Long = 0L
 
     /** trip km at the last plan swap; projection indexes new plans from zero */
     @Volatile
@@ -61,6 +64,18 @@ object RouteState {
     /** SoC at the last plan swap; null means use the trip anchor */
     @Volatile
     var planAnchorSoc: Double? = null
+
+    /** frame the projection indexes a swapped plan with, or null pre-swap */
+    fun rebasePlanFrame(tripKm: Double, anchorSocPercent: Double) {
+        planKmOffset = tripKm
+        planAnchorSoc = anchorSocPercent
+    }
+
+    /** fresh trip: projection indexes the plan from zero again */
+    fun clearPlanFrame() {
+        planKmOffset = 0.0
+        planAnchorSoc = null
+    }
 }
 
 /** one navigation GPS fix as published by the tracker */
@@ -77,3 +92,11 @@ enum class NavReplanStatus {
     ACTIVE,
     FAILED,
 }
+
+/**
+ * Re-plan failure text safe for the driving card and logcat: exception
+ * messages embed the request URL, and OCM URLs carry `?key=...`. Stripping
+ * the query keeps the user's API key off the screen.
+ */
+internal fun sanitizedReplanError(e: Throwable?): String? =
+    e?.message?.substringBefore('?')?.take(80)

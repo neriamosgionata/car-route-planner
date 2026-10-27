@@ -13,6 +13,7 @@ import android.os.IBinder
 import androidx.core.content.ContextCompat
 import com.mg4.routeplanner.NavReplanStatus
 import com.mg4.routeplanner.RouteState
+import com.mg4.routeplanner.sanitizedReplanError
 import com.mg4.routeplanner.data.CalibrationStore
 import com.mg4.routeplanner.data.ChargerSourcing
 import com.mg4.routeplanner.data.VehicleRegistry
@@ -249,8 +250,7 @@ class ObdService : Service() {
                 lastReplanFactor = null
                 chargeStreak = 0
                 tripPlan = RouteState.plan
-                RouteState.planKmOffset = 0.0
-                RouteState.planAnchorSoc = null
+                RouteState.clearPlanFrame()
                 RouteState.navReplanStatus = NavReplanStatus.IDLE
                 RouteState.navReplanError = null
             }
@@ -334,7 +334,7 @@ class ObdService : Service() {
 
             // background re-plan: every 50 km driven, 30 min, or when the live
             // consumption factor has drifted (headwind/motorway/temperature)
-            if (navigating && RouteState.plan != null && !RouteState.replanInFlight) {
+            if (navigating && RouteState.plan != null && !RouteState.replanInFlight.get()) {
                 val kmSince = ObdState.tripKmDriven - lastReplanKm
                 val minSince = (System.currentTimeMillis() - lastReplanMs) / 60000.0
                 if (shouldTriggerReplan(kmSince, minSince, lastReplanKm > 0.0, curFactor, lastReplanFactor)) {
@@ -389,16 +389,16 @@ class ObdService : Service() {
      * distance), the live SoC and the live consumption factor.
      */
     private fun triggerReplan(liveSocPercent: Double?, factorHint: Double?) {
-        if (RouteState.replanInFlight) return
-        RouteState.replanInFlight = true
+        if (!RouteState.replanInFlight.compareAndSet(false, true)) return
         RouteState.navReplanStatus = NavReplanStatus.ACTIVE
         RouteState.navReplanError = null
         // bookkeeping up front: a failed re-plan must not retrigger on the next poll
         lastReplanKm = ObdState.tripKmDriven
         lastReplanMs = System.currentTimeMillis()
         val capturedPlan = RouteState.plan
+        val capturedTrip = RouteState.navTripId
         if (capturedPlan == null) {
-            RouteState.replanInFlight = false
+            RouteState.replanInFlight.set(false)
             RouteState.navReplanStatus = NavReplanStatus.IDLE
             return
         }
@@ -411,9 +411,12 @@ class ObdService : Service() {
                 val pos = capturedPlan.points[idx]
                 val tripStart = ObdState.tripStartSoc.value ?: return@launch
                 val socPct = liveSocPercent ?: return@launch
+                val kmOffset = RouteState.planKmOffset
+                val anchorSocFb = RouteState.planAnchorSoc ?: tripStart
+                val anchorKmFb = if (RouteState.planAnchorSoc != null) 0.0 else ObdState.tripAnchorKm
                 val factor = factorHint ?: LiveProjection.liveFactor(
-                    capturedPlan, tripStart, ObdState.tripAnchorKm, driven, socPct,
-                    ObdState.socHistorySnapshot(),
+                    capturedPlan, anchorSocFb, anchorKmFb, driven, socPct,
+                    ObdState.socHistorySnapshot(), kmOffset,
                 ) ?: 1.0
 
                 val net = NetClient()
@@ -440,20 +443,27 @@ class ObdService : Service() {
                 )
                 // publish only if the plan wasn't replaced meanwhile (phone re-plan):
                 // live projections preserve the points instance, a fresh plan doesn't
-                if (RouteState.navigating && RouteState.plan?.points === capturedPlan.points) {
+                if (RouteState.navigating && RouteState.navTripId == capturedTrip &&
+                    RouteState.plan?.points === capturedPlan.points
+                ) {
                     RouteState.plan = result
-                    RouteState.planKmOffset = driven
-                    RouteState.planAnchorSoc = socPct
+                    RouteState.rebasePlanFrame(driven, socPct)
                     RouteState.navReplanStatus = NavReplanStatus.IDLE
+                    RouteState.navReplanError = null
                 }
                 android.util.Log.d("Replan", "background re-plan OK: ${"%.0f".format(result.distanceKm)} km, " +
                     "${result.stops.size} stops, arrival ${"%.0f".format(result.arrivalSoc * 100)}%, factor ${"%.2f".format(factor)}")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                android.util.Log.w("Replan", "background re-plan failed (keeping current plan): ${e.message}")
+                android.util.Log.w("Replan", "background re-plan failed (keeping current plan): ${sanitizedReplanError(e)}")
                 RouteState.navReplanStatus = NavReplanStatus.FAILED
-                RouteState.navReplanError = e.message?.take(80)
+                RouteState.navReplanError = sanitizedReplanError(e)
             } finally {
-                RouteState.replanInFlight = false
+                RouteState.replanInFlight.set(false)
+                if (RouteState.navReplanStatus == NavReplanStatus.ACTIVE) {
+                    RouteState.navReplanStatus = NavReplanStatus.IDLE
+                }
             }
         }
     }

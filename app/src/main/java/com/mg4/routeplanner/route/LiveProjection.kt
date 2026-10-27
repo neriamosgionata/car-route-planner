@@ -182,12 +182,12 @@ object LiveProjection {
                 chargeMinutes = model.chargeTimeMinutes(arrival, target, stop.powerKw) +
                     vehicle.chargingSetupMinutes,
                 // drive time from NOW (passed stops are dropped from the list)
-                arrivalMinutes = (stop.distanceFromStartKm - distanceDrivenKm) / speed * 60.0,
+                arrivalMinutes = (stop.distanceFromStartKm - drivenKm) / speed * 60.0,
             )
         }
         projectedFinal += offset
 
-        val driveMin = (plan.distanceKm - distanceDrivenKm) / speed * 60.0
+        val driveMin = (plan.distanceKm - drivenKm) / speed * 60.0
         val durationMinutes = driveMin + projectedStops.sumOf { it.chargeMinutes }
         return plan.copy(
             arrivalSoc = projectedFinal.coerceIn(0.0, 1.0),
