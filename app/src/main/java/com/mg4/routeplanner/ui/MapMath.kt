@@ -73,8 +73,7 @@ internal fun bearingDeg(lat1: Double, lon1: Double, lat2: Double, lon2: Double):
 }
 
 /** web-mercator y for a latitude in degrees */
-internal fun mercY(latDeg: Double): Double =
-    Math.log(Math.tan(Math.PI / 4.0 + Math.toRadians(latDeg) / 2.0))
+internal fun mercY(latDeg: Double): Double =    Math.log(Math.tan(Math.PI / 4.0 + Math.toRadians(latDeg) / 2.0))
 
 /** inverse of [mercY] */
 internal fun invMercY(merc: Double): Double =
@@ -143,4 +142,77 @@ internal fun computeFitCamera(
         longitude = (minLon + maxLon) / 2.0,
         zoom = zoom,
     )
+}
+
+/** off-route distance in meters that starts the sustained-deviation counter */
+internal const val DEVIATION_THRESHOLD_M = 200.0
+
+/** consecutive over-threshold fixes while moving that fire the trigger */
+internal const val DEVIATION_CONSECUTIVE_FIXES = 3
+
+/**
+ * Perpendicular distance in meters from a fix to the nearest route segment,
+ * or null when the route has fewer than two points. Equirectangular
+ * projection per segment: exact enough at road-trip scales, cheap enough to
+ * run on every GPS fix.
+ */
+internal fun distanceToRouteMeters(
+    points: List<com.mg4.routeplanner.route.RoutePoint>,
+    lat: Double,
+    lon: Double,
+): Double? {
+    if (points.size < 2) return null
+    val kx = Math.cos(Math.toRadians(lat)) * 111_320.0
+    val ky = 110_540.0
+    var best = Double.MAX_VALUE
+    for (i in 0 until points.size - 1) {
+        val ax = points[i].longitude * kx
+        val ay = points[i].latitude * ky
+        val bx = points[i + 1].longitude * kx
+        val by = points[i + 1].latitude * ky
+        val px = lon * kx
+        val py = lat * ky
+        val dx = bx - ax
+        val dy = by - ay
+        val len2 = dx * dx + dy * dy
+        // zero-length segment (duplicate points): measure to the point itself
+        val t = if (len2 < 1e-9) 0.0 else ((px - ax) * dx + (py - ay) * dy) / len2
+        val cx = ax + dx * t.coerceIn(0.0, 1.0)
+        val cy = ay + dy * t.coerceIn(0.0, 1.0)
+        val d = Math.hypot(px - cx, py - cy)
+        if (d < best) best = d
+    }
+    return best
+}
+
+/**
+ * Sustained-deviation trigger: fires once after [DEVIATION_CONSECUTIVE_FIXES]
+ * consecutive over-threshold fixes while moving, then stays quiet until
+ * [reset]. Any return inside the corridor or standstill restarts the count,
+ * so brief pull-offs and parking never fire it.
+ */
+internal class DeviationTrigger(
+    private val thresholdM: Double = DEVIATION_THRESHOLD_M,
+    private val requiredConsecutive: Int = DEVIATION_CONSECUTIVE_FIXES,
+) {
+    private var count = 0
+    private var fired = false
+
+    fun update(offRoute: Boolean, moving: Boolean): Boolean {
+        if (!offRoute || !moving) {
+            count = 0
+            return false
+        }
+        count++
+        if (count >= requiredConsecutive && !fired) {
+            fired = true
+            return true
+        }
+        return false
+    }
+
+    fun reset() {
+        count = 0
+        fired = false
+    }
 }
