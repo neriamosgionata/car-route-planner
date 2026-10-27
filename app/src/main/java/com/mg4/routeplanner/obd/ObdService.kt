@@ -249,6 +249,10 @@ class ObdService : Service() {
                 lastReplanFactor = null
                 chargeStreak = 0
                 tripPlan = RouteState.plan
+                // fresh trip: projection indexes the plan from zero
+                RouteState.planKmOffset = 0.0
+                RouteState.planAnchorSoc = null
+                RouteState.navReplanStatus = "idle"
             }
             if (navigating && ObdState.tripStartSoc.value == null) {
                 ObdState.markTripStart()
@@ -292,8 +296,17 @@ class ObdService : Service() {
                 val plan = RouteState.plan
                 if (plan != null) {
                     val history = ObdState.socHistorySnapshot()
+                    // plan-frame anchors: a swapped-in plan restarts cumulativeKm
+                    // at zero, so index it from the swap point, not trip start
+                    val kmOffset = RouteState.planKmOffset
+                    val anchorSoc = RouteState.planAnchorSoc ?: anchorNow
+                    val anchorKm = if (RouteState.planAnchorSoc != null) {
+                        0.0
+                    } else {
+                        ObdState.tripAnchorKm
+                    }
                     curFactor = LiveProjection.liveFactor(
-                        plan, anchorNow, ObdState.tripAnchorKm, ObdState.tripKmDriven, soc, history,
+                        plan, anchorSoc, anchorKm, ObdState.tripKmDriven, soc, history, kmOffset,
                     )
                     ObdState.lastLiveFactor = curFactor
                     val projected = LiveProjection.project(
@@ -301,8 +314,8 @@ class ObdService : Service() {
                         VehicleRegistry.byId(RouteState.vehicleId),
                         calibration,
                         soc,
-                        anchorNow,
-                        ObdState.tripAnchorKm,
+                        anchorSoc,
+                        anchorKm,
                         ObdState.tripKmDriven,
                         ObdState.tripAvgSpeedKmh,
                         destBufferSoc = RouteState.arrivalBufferSoc,
@@ -310,6 +323,7 @@ class ObdService : Service() {
                         maxChargeSoc = RouteState.maxChargeSoc,
                         history = history,
                         packTempC = ObdState.livePackTempC(),
+                        kmOffset = kmOffset,
                     )
                     // identity guard: don't overwrite a plan the phone just re-planned
                     if (projected != null && RouteState.plan === plan &&
@@ -377,14 +391,18 @@ class ObdService : Service() {
      * distance), the live SoC and the live consumption factor.
      */
     private fun triggerReplan(liveSocPercent: Double?, factorHint: Double?) {
-        if (replanning) return
+        if (replanning || RouteState.replanInFlight) return
         replanning = true
+        RouteState.replanInFlight = true
+        RouteState.navReplanStatus = "active"
         // bookkeeping up front: a failed re-plan must not retrigger on the next poll
         lastReplanKm = ObdState.tripKmDriven
         lastReplanMs = System.currentTimeMillis()
         val capturedPlan = RouteState.plan
         if (capturedPlan == null) {
             replanning = false
+            RouteState.replanInFlight = false
+            RouteState.navReplanStatus = "idle"
             return
         }
         scope.launch {
@@ -427,13 +445,20 @@ class ObdService : Service() {
                 // live projections preserve the points instance, a fresh plan doesn't
                 if (RouteState.navigating && RouteState.plan?.points === capturedPlan.points) {
                     RouteState.plan = result
+                    // rebase the projection frame: the new plan restarts
+                    // cumulativeKm at zero while the trip odometer continues
+                    RouteState.planKmOffset = driven
+                    RouteState.planAnchorSoc = socPct
+                    RouteState.navReplanStatus = "idle"
                 }
                 android.util.Log.d("Replan", "background re-plan OK: ${"%.0f".format(result.distanceKm)} km, " +
                     "${result.stops.size} stops, arrival ${"%.0f".format(result.arrivalSoc * 100)}%, factor ${"%.2f".format(factor)}")
             } catch (e: Exception) {
                 android.util.Log.w("Replan", "background re-plan failed (keeping current plan): ${e.message}")
+                RouteState.navReplanStatus = "failed-replan"
             } finally {
                 replanning = false
+                RouteState.replanInFlight = false
             }
         }
     }

@@ -168,6 +168,60 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         com.mg4.routeplanner.location.NavLocationService.stop(getApplication())
     }
 
+    /**
+     * Deviation re-plan from a GPS fix (U4): runs without the OBD service, so
+     * it works with or without a dongle. Shares the in-flight guard with the
+     * energy re-plan path; the swap carries the same identity guard and the
+     * projection rebase as a service re-plan.
+     */
+    fun requestDeviationReplan(lat: Double, lon: Double) {
+        val s = _state.value
+        val active = RouteState.plan ?: return
+        if (!RouteState.navigating || RouteState.replanInFlight) return
+        RouteState.replanInFlight = true
+        RouteState.navReplanStatus = "active"
+        viewModelScope.launch {
+            try {
+                val soc = com.mg4.routeplanner.obd.ObdState.liveSocFraction()
+                    ?: predictedSocAt(active.points, lat, lon)
+                    ?: return@launch
+                val net = NetClient()
+                val planner = RoutePlanner(
+                    vehicle = s.vehicle,
+                    calibration = calibration,
+                    osrm = OsrmClient(net),
+                    elevation = ElevationClient(net),
+                    weatherClient = WeatherClient(net),
+                    ocm = com.mg4.routeplanner.data.ChargerSourcing.create(getApplication(), net),
+                    label = "replan",
+                    roadMode = active.usedRoadMode,
+                )
+                planner.setLiveConsumptionFactor(currentLiveFactor() ?: 1.0)
+                planner.setBatteryTempC(com.mg4.routeplanner.obd.ObdState.livePackTempC())
+                val result = withContext(Dispatchers.IO) {
+                    planner.plan(
+                        lat, lon, active.endLat, active.endLon, soc,
+                        maxChargeSoc = RouteState.maxChargeSoc,
+                        arrivalBufferSoc = RouteState.arrivalBufferSoc,
+                        chargerArrivalSoc = RouteState.chargerArrivalSoc,
+                    )
+                }
+                if (RouteState.navigating && RouteState.plan?.points === active.points) {
+                    RouteState.plan = result
+                    RouteState.planKmOffset = com.mg4.routeplanner.obd.ObdState.tripKmDriven
+                    RouteState.planAnchorSoc = soc * 100.0 // percent, like the trip anchor
+                    RouteState.navReplanStatus = "idle"
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                RouteState.navReplanStatus = "failed-replan"
+            } finally {
+                RouteState.replanInFlight = false
+            }
+        }
+    }
+
     private fun hasFineLocation(): Boolean =
         androidx.core.content.ContextCompat.checkSelfPermission(
             getApplication(),

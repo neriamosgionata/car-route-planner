@@ -200,6 +200,16 @@ class MapMathTest {
     }
 
     @Test
+    fun `predicted soc comes from the nearest route point`() {
+        val pts = listOf(
+            routePoint(lat = 47.0, lon = 8.0, cumulativeKm = 0.0, soc = 0.9),
+            routePoint(lat = 47.1, lon = 8.0, cumulativeKm = 11.1, soc = 0.8),
+        )
+        assertEquals(0.8, predictedSocAt(pts, 47.09, 8.001)!!, 1e-9)
+        assertNull(predictedSocAt(emptyList(), 47.0, 8.0))
+    }
+
+    @Test
     fun `the trigger fires on sustained deviation while moving`() {
         val trigger = DeviationTrigger()
         assertEquals(false, trigger.update(offRoute = true, moving = true))

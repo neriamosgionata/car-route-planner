@@ -535,6 +535,8 @@ fun MapTab(vm: PlanViewModel) {
     var lastGps by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     var lastGpsBearing by remember { mutableStateOf(0.0) }
     var navUiTick by remember { mutableStateOf(0) }
+    val deviationTrigger = remember { DeviationTrigger() }
+    var lastMotionFix by remember { mutableStateOf<Triple<Double, Double, Long>?>(null) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(2000)
@@ -546,14 +548,16 @@ fun MapTab(vm: PlanViewModel) {
             if (map == null) continue
             if (!nav || p == null) {
                 lastGps = null
+                lastMotionFix = null
+                deviationTrigger.reset()
                 hideCar(map)
                 continue
             }
+            val nowMs = System.currentTimeMillis()
+            val gpsLive = com.mg4.routeplanner.location.NavLocationService.isNavFixLive(
+                nowMs, com.mg4.routeplanner.RouteState.navFixTimeMs,
+            ) && com.mg4.routeplanner.RouteState.navAccuracyM <= GPS_MAX_ACCURACY_M
             val pos: CarPosition? = run {
-                val nowMs = System.currentTimeMillis()
-                val gpsLive = com.mg4.routeplanner.location.NavLocationService.isNavFixLive(
-                    nowMs, com.mg4.routeplanner.RouteState.navFixTimeMs,
-                ) && com.mg4.routeplanner.RouteState.navAccuracyM <= GPS_MAX_ACCURACY_M
                 if (gpsLive) {
                     val flat = com.mg4.routeplanner.RouteState.navLat to com.mg4.routeplanner.RouteState.navLon
                     // snap to the corridor for rendering; raw GPS once truly departed
@@ -584,6 +588,45 @@ fun MapTab(vm: PlanViewModel) {
             if (pos == null) {
                 hideCar(map)
                 continue
+            }
+            // sustained off-route driving re-plans from the GPS fix; any
+            // return or standstill restarts the counter (brief pull-offs
+            // never fire it)
+            val gpsOffM = if (gpsLive) {
+                distanceToRouteMeters(p.points, com.mg4.routeplanner.RouteState.navLat, com.mg4.routeplanner.RouteState.navLon)
+            } else {
+                null
+            }
+            if (gpsOffM == null) {
+                deviationTrigger.reset()
+            } else {
+                val obdSpeed = com.mg4.routeplanner.obd.ObdState.readings.value.speedKmh
+                // moving from the OBD speedometer when connected, else from
+                // GPS displacement between fixes (a stationary car never fires)
+                val gpsMoving = run {
+                    val prev = lastMotionFix
+                    lastMotionFix = Triple(
+                        com.mg4.routeplanner.RouteState.navLat,
+                        com.mg4.routeplanner.RouteState.navLon,
+                        nowMs,
+                    )
+                    prev == null || run {
+                        val dtSec = ((nowMs - prev.third) / 1000.0).coerceAtLeast(0.5)
+                        com.mg4.routeplanner.data.GeoTools.distanceKm(
+                            prev.first, prev.second,
+                            com.mg4.routeplanner.RouteState.navLat,
+                            com.mg4.routeplanner.RouteState.navLon,
+                        ) * 1000.0 / dtSec > 1.5
+                    }
+                }
+                val moving = (obdConnected && obdSpeed != null &&
+                    obdSpeed > com.mg4.routeplanner.obd.ObdState.MOVING_SPEED_KMH) || gpsMoving
+                if (deviationTrigger.update(gpsOffM > DEVIATION_THRESHOLD_M, moving)) {
+                    vm.requestDeviationReplan(
+                        com.mg4.routeplanner.RouteState.navLat,
+                        com.mg4.routeplanner.RouteState.navLon,
+                    )
+                }
             }
             placeCar(map, pos)
             if (!userMoved && dragTarget == null) {

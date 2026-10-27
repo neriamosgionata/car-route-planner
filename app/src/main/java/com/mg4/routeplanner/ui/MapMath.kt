@@ -259,3 +259,28 @@ internal const val GPS_MAX_ACCURACY_M = 50f
 
 /** render snapped to the corridor inside this distance; raw GPS beyond it */
 internal const val GPS_SNAP_M = 50.0
+
+/**
+ * Plan-predicted SoC at the route point nearest a fix, or null when the route
+ * has no points. Seeds a GPS re-plan's start SoC when no live OBD reading
+ * exists: it assumes the replaced plan was right so far.
+ */
+internal fun predictedSocAt(
+    points: List<com.mg4.routeplanner.route.RoutePoint>,
+    lat: Double,
+    lon: Double,
+): Double? {
+    if (points.isEmpty()) return null
+    val kx = Math.cos(Math.toRadians(lat)) * 111_320.0
+    val ky = 110_540.0
+    var best: com.mg4.routeplanner.route.RoutePoint? = null
+    var bestD = Double.MAX_VALUE
+    for (p in points) {
+        val d = Math.hypot((p.longitude - lon) * kx, (p.latitude - lat) * ky)
+        if (d < bestD) {
+            bestD = d
+            best = p
+        }
+    }
+    return best?.soc
+}

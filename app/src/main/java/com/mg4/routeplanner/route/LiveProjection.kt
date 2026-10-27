@@ -42,12 +42,25 @@ object LiveProjection {
         distanceDrivenKm: Double,
         socPercent: Double?,
         history: List<ObdState.SocSample> = emptyList(),
+        kmOffset: Double = 0.0,
     ): Double? {
         val soc = socPercent ?: return null
         if (soc <= 0.0 || distanceDrivenKm <= 0.0) return null
+        // plan-frame kilometres: a swapped-in plan restarts cumulativeKm at
+        // zero while the trip odometer keeps counting (see planKmOffset)
+        val drivenKm = distanceDrivenKm - kmOffset
+        val fromKm = anchorKm - kmOffset
+        val planHistory = if (kmOffset == 0.0) {
+            history
+        } else {
+            history.mapNotNull {
+                val shifted = it.km - kmOffset
+                if (shifted < 0.0) null else it.copy(km = shifted)
+            }
+        }
         val pts = plan.points
         if (pts.size < 2) return null
-        var nowIdx = pts.indexOfLast { it.cumulativeKm <= distanceDrivenKm }
+        var nowIdx = pts.indexOfLast { it.cumulativeKm <= drivenKm }
         if (nowIdx < 0) nowIdx = 0
         if (nowIdx >= pts.size - 1) return null
 
@@ -60,13 +73,13 @@ object LiveProjection {
             return actualDrop / predictedDrop
         }
 
-        val tripFactor = factorFrom(anchorKm, anchorSocPercent)
-        val drivenFromAnchor = (distanceDrivenKm - anchorKm).coerceAtLeast(0.0)
+        val tripFactor = factorFrom(fromKm, anchorSocPercent)
+        val drivenFromAnchor = (drivenKm - fromKm).coerceAtLeast(0.0)
         val windowKm = (drivenFromAnchor * FACTOR_WINDOW_FRACTION)
             .coerceIn(FACTOR_WINDOW_MIN_KM, FACTOR_WINDOW_MAX_KM)
-        val windowStart = maxOf(distanceDrivenKm - windowKm, anchorKm)
-        val windowSample = history.firstOrNull {
-            it.km >= windowStart && distanceDrivenKm - it.km >= FACTOR_WINDOW_MIN_SPAN_KM
+        val windowStart = maxOf(drivenKm - windowKm, fromKm)
+        val windowSample = planHistory.firstOrNull {
+            it.km >= windowStart && drivenKm - it.km >= FACTOR_WINDOW_MIN_SPAN_KM
         }
         val windowFactor = windowSample?.let { factorFrom(it.km, it.socPercent) }
         return (windowFactor ?: tripFactor)?.coerceIn(0.6, 1.6)
@@ -93,13 +106,15 @@ object LiveProjection {
         maxChargeSoc: Double = 0.80,
         history: List<ObdState.SocSample> = emptyList(),
         packTempC: Double? = null,
+        kmOffset: Double = 0.0,
     ): PlanResult? {
         val factor = liveFactor(
-            plan, anchorSocPercent, anchorKm, distanceDrivenKm, socPercent, history,
+            plan, anchorSocPercent, anchorKm, distanceDrivenKm, socPercent, history, kmOffset,
         ) ?: return null
         val soc = socPercent ?: return null
+        val drivenKm = (distanceDrivenKm - kmOffset).coerceAtLeast(0.0)
         val pts = plan.points
-        var nowIdx = pts.indexOfLast { it.cumulativeKm <= distanceDrivenKm }
+        var nowIdx = pts.indexOfLast { it.cumulativeKm <= drivenKm }
         if (nowIdx < 0) nowIdx = 0
         if (nowIdx >= pts.size - 1) return null
         val predictedNow = pts[nowIdx].soc
@@ -116,11 +131,11 @@ object LiveProjection {
         val model = ConsumptionModel(vehicle, calibration)
         model.batteryTempOverrideC = packTempC
         val speed = (liveAvgSpeedKmh ?: plan.avgSpeedKmh).coerceAtLeast(30.0)
-        val remainingStops = plan.stops.filter { it.distanceFromStartKm > distanceDrivenKm }
+        val remainingStops = plan.stops.filter { it.distanceFromStartKm > drivenKm }
         if (remainingStops.isEmpty()) {
             // no stops ahead: just project the final arrival and ETA
             val projectedFinal = arrivalAt(plan.distanceKm)
-            val driveMin = (plan.distanceKm - distanceDrivenKm) / speed * 60.0
+            val driveMin = (plan.distanceKm - drivenKm) / speed * 60.0
             return plan.copy(
                 arrivalSoc = projectedFinal,
                 durationMinutes = driveMin,

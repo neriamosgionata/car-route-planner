@@ -56,4 +56,16 @@ object RouteState {
     /** re-plan status for the driving card: idle, active, failed-<reason> */
     @Volatile
     var navReplanStatus: String = "idle"
+
+    /** true while any re-plan (energy or deviation) is running */
+    @Volatile
+    var replanInFlight: Boolean = false
+
+    /** trip km at the last plan swap; projection indexes new plans from zero */
+    @Volatile
+    var planKmOffset: Double = 0.0
+
+    /** SoC at the last plan swap; null means use the trip anchor */
+    @Volatile
+    var planAnchorSoc: Double? = null
 }
