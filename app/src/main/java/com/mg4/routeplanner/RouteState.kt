@@ -38,24 +38,17 @@ object RouteState {
     @Volatile
     var roadMode: RoadMode = RoadMode.BOTH
 
-    /** latest navigation GPS fix (NaN when never received) */
+    /** latest navigation GPS fix (null when never received) */
     @Volatile
-    var navLat: Double = Double.NaN
+    var navFix: NavFix? = null
 
+    /** re-plan status for the driving card */
     @Volatile
-    var navLon: Double = Double.NaN
+    var navReplanStatus: NavReplanStatus = NavReplanStatus.IDLE
 
-    /** fix accuracy in meters, as reported by the provider */
+    /** re-plan failure reason, set alongside FAILED */
     @Volatile
-    var navAccuracyM: Float = Float.MAX_VALUE
-
-    /** fix wall-clock time in ms; staleness is judged against this */
-    @Volatile
-    var navFixTimeMs: Long = 0L
-
-    /** re-plan status for the driving card: idle, active, failed-<reason> */
-    @Volatile
-    var navReplanStatus: String = "idle"
+    var navReplanError: String? = null
 
     /** true while any re-plan (energy or deviation) is running */
     @Volatile
@@ -68,4 +61,19 @@ object RouteState {
     /** SoC at the last plan swap; null means use the trip anchor */
     @Volatile
     var planAnchorSoc: Double? = null
+}
+
+/** one navigation GPS fix as published by the tracker */
+data class NavFix(
+    val lat: Double,
+    val lon: Double,
+    val accuracyM: Float,
+    val fixTimeMs: Long,
+)
+
+/** re-plan lifecycle state shown on the driving card */
+enum class NavReplanStatus {
+    IDLE,
+    ACTIVE,
+    FAILED,
 }

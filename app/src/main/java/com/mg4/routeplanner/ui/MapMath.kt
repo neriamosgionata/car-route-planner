@@ -150,21 +150,17 @@ internal const val DEVIATION_THRESHOLD_M = 200.0
 /** consecutive over-threshold fixes while moving that fire the trigger */
 internal const val DEVIATION_CONSECUTIVE_FIXES = 3
 
-/**
- * Perpendicular distance in meters from a fix to the nearest route segment,
- * or null when the route has fewer than two points. Equirectangular
- * projection per segment: exact enough at road-trip scales, cheap enough to
- * run on every GPS fix.
- */
-internal fun distanceToRouteMeters(
+/** Nearest route segment projection for a fix, or null when fewer than two points. */
+internal fun nearestProjection(
     points: List<com.mg4.routeplanner.route.RoutePoint>,
     lat: Double,
     lon: Double,
-): Double? {
+): Pair<Pair<Double, Double>, Double>? {
     if (points.size < 2) return null
     val kx = Math.cos(Math.toRadians(lat)) * 111_320.0
     val ky = 110_540.0
-    var best = Double.MAX_VALUE
+    var best: Pair<Double, Double>? = null
+    var bestD = Double.MAX_VALUE
     for (i in 0 until points.size - 1) {
         val ax = points[i].longitude * kx
         val ay = points[i].latitude * ky
@@ -177,19 +173,28 @@ internal fun distanceToRouteMeters(
         val len2 = dx * dx + dy * dy
         // zero-length segment (duplicate points): measure to the point itself
         val t = if (len2 < 1e-9) 0.0 else ((px - ax) * dx + (py - ay) * dy) / len2
-        val cx = ax + dx * t.coerceIn(0.0, 1.0)
-        val cy = ay + dy * t.coerceIn(0.0, 1.0)
+        val tc = t.coerceIn(0.0, 1.0)
+        val cx = ax + dx * tc
+        val cy = ay + dy * tc
         val d = Math.hypot(px - cx, py - cy)
-        if (d < best) best = d
+        if (d < bestD) {
+            bestD = d
+            best = Pair(cy / ky, cx / kx)
+        }
     }
-    return best
+    return best?.let { it to bestD }
 }
 
+/** Distance in meters from a fix to the nearest route segment, or null. */
+internal fun distanceToRouteMeters(
+    points: List<com.mg4.routeplanner.route.RoutePoint>,
+    lat: Double,
+    lon: Double,
+): Double? = nearestProjection(points, lat, lon)?.second
+
 /**
- * Sustained-deviation trigger: fires once after [DEVIATION_CONSECUTIVE_FIXES]
- * consecutive over-threshold fixes while moving, then stays quiet until
- * [reset]. Any return inside the corridor or standstill restarts the count,
- * so brief pull-offs and parking never fire it.
+ * Sustained-deviation trigger: fires once after the configured consecutive
+ * over-threshold fixes while moving, then stays quiet until [reset].
  */
 internal class DeviationTrigger(
     private val thresholdM: Double = DEVIATION_THRESHOLD_M,
@@ -217,42 +222,12 @@ internal class DeviationTrigger(
     }
 }
 
-/**
- * Nearest point on the route to a fix, or null when the route has fewer than
- * two points. The arrow renders this inside the corridor; raw GPS outside it.
- */
+/** Nearest point on the route to a fix, or null. */
 internal fun nearestRoutePoint(
     points: List<com.mg4.routeplanner.route.RoutePoint>,
     lat: Double,
     lon: Double,
-): Pair<Double, Double>? {
-    if (points.size < 2) return null
-    val kx = Math.cos(Math.toRadians(lat)) * 111_320.0
-    val ky = 110_540.0
-    var best: Pair<Double, Double>? = null
-    var bestD = Double.MAX_VALUE
-    for (i in 0 until points.size - 1) {
-        val ax = points[i].longitude * kx
-        val ay = points[i].latitude * ky
-        val bx = points[i + 1].longitude * kx
-        val by = points[i + 1].latitude * ky
-        val px = lon * kx
-        val py = lat * ky
-        val dx = bx - ax
-        val dy = by - ay
-        val len2 = dx * dx + dy * dy
-        val t = if (len2 < 1e-9) 0.0 else ((px - ax) * dx + (py - ay) * dy) / len2
-        val tc = t.coerceIn(0.0, 1.0)
-        val cx = ax + dx * tc
-        val cy = ay + dy * tc
-        val d = Math.hypot(px - cx, py - cy)
-        if (d < bestD) {
-            bestD = d
-            best = Pair(cy / ky, cx / kx)
-        }
-    }
-    return best
-}
+): Pair<Double, Double>? = nearestProjection(points, lat, lon)?.first
 
 /** fixes worse than this are never treated as live */
 internal const val GPS_MAX_ACCURACY_M = 50f
@@ -260,11 +235,7 @@ internal const val GPS_MAX_ACCURACY_M = 50f
 /** render snapped to the corridor inside this distance; raw GPS beyond it */
 internal const val GPS_SNAP_M = 50.0
 
-/**
- * Plan-predicted SoC at the route point nearest a fix, or null when the route
- * has no points. Seeds a GPS re-plan's start SoC when no live OBD reading
- * exists: it assumes the replaced plan was right so far.
- */
+/** Plan-predicted SoC at the route point nearest a fix, or null. */
 internal fun predictedSocAt(
     points: List<com.mg4.routeplanner.route.RoutePoint>,
     lat: Double,

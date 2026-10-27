@@ -46,8 +46,6 @@ object LiveProjection {
     ): Double? {
         val soc = socPercent ?: return null
         if (soc <= 0.0 || distanceDrivenKm <= 0.0) return null
-        // plan-frame kilometres: a swapped-in plan restarts cumulativeKm at
-        // zero while the trip odometer keeps counting (see planKmOffset)
         val drivenKm = distanceDrivenKm - kmOffset
         val fromKm = anchorKm - kmOffset
         val planHistory = if (kmOffset == 0.0) {

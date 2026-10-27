@@ -11,30 +11,29 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
-import android.os.Bundle
 import android.os.IBinder
 import android.os.Looper
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.mg4.routeplanner.NavFix
 import com.mg4.routeplanner.RouteState
 import com.mg4.routeplanner.ui.MainActivity
 
 /**
  * Foreground GPS tracking, alive only while navigating (U1).
- *
- * Independent of the OBD connection: drivers navigating without a dongle get
- * fixes exactly like connected ones. Fixes flow into the shared
- * navigation-position state on [RouteState]; the follow loop, the deviation
- * trigger, and the re-plan path consume that state, never this service.
  */
 class NavLocationService : Service() {
 
-    private var fusedClient: com.google.android.gms.location.FusedLocationProviderClient? = null
-    private var fusedCallback: com.google.android.gms.location.LocationCallback? = null
+    private var fusedClient: FusedLocationProviderClient? = null
+    private var fusedCallback: LocationCallback? = null
     private var platformManager: LocationManager? = null
-    private val platformListener = object : LocationListener {
-        override fun onLocationChanged(location: Location) = publish(location)
-        @Deprecated("Deprecated in Java")
-        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
-    }
+    private val platformListener = LocationListener { publish(it) }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -60,14 +59,11 @@ class NavLocationService : Service() {
         super.onDestroy()
     }
 
-    private fun hasPermission(): Boolean =
-        androidx.core.content.ContextCompat.checkSelfPermission(
-            this, android.Manifest.permission.ACCESS_FINE_LOCATION,
-        ) == PackageManager.PERMISSION_GRANTED
+    private fun hasPermission(): Boolean = this.hasFineLocation()
 
     @android.annotation.SuppressLint("MissingPermission")
     private fun startTracking() {
-        if (!hasPermission()) return // denied: navigation stays on the OBD arrow path
+        if (!hasPermission()) return
         stopTracking()
         if (tryStartFused()) return
         startPlatform()
@@ -77,28 +73,27 @@ class NavLocationService : Service() {
     @android.annotation.SuppressLint("MissingPermission")
     private fun tryStartFused(): Boolean {
         return try {
-            val availability = com.google.android.gms.common.GoogleApiAvailability.getInstance()
+            val availability = GoogleApiAvailability.getInstance()
                 .isGooglePlayServicesAvailable(this)
-            if (availability != com.google.android.gms.common.ConnectionResult.SUCCESS) return false
-            val client = com.google.android.gms.location.LocationServices.getFusedLocationProviderClient(this)
-            val request = com.google.android.gms.location.LocationRequest.Builder(
-                com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY,
+            if (availability != ConnectionResult.SUCCESS) return false
+            val client = LocationServices.getFusedLocationProviderClient(this)
+            val request = LocationRequest.Builder(
+                Priority.PRIORITY_HIGH_ACCURACY,
                 UPDATE_INTERVAL_MS,
             ).setMinUpdateDistanceMeters(MIN_DISTANCE_M).build()
-            val callback = object : com.google.android.gms.location.LocationCallback() {
-                override fun onLocationResult(result: com.google.android.gms.location.LocationResult) {
+            val callback = object : LocationCallback() {
+                override fun onLocationResult(result: LocationResult) {
                     result.lastLocation?.let(::publish)
                 }
             }
-            // seed from the last known fix so the arrow never waits on a cold start
             client.lastLocation.addOnSuccessListener { it?.let(::publish) }
             client.requestLocationUpdates(request, callback, Looper.getMainLooper())
             fusedClient = client
             fusedCallback = callback
             updateNotification("Tracking GPS")
             true
-        } catch (_: Exception) {
-            // NoClassDefFoundError and friends on Play-less devices: platform path below
+        } catch (_: Throwable) {
+            // missing GMS classes on Play-less devices fall through to the platform path
             false
         }
     }
@@ -126,10 +121,12 @@ class NavLocationService : Service() {
     }
 
     private fun publish(location: Location) {
-        RouteState.navLat = location.latitude
-        RouteState.navLon = location.longitude
-        RouteState.navAccuracyM = if (location.hasAccuracy()) location.accuracy else Float.MAX_VALUE
-        RouteState.navFixTimeMs = System.currentTimeMillis()
+        RouteState.navFix = NavFix(
+            lat = location.latitude,
+            lon = location.longitude,
+            accuracyM = if (location.hasAccuracy()) location.accuracy else Float.MAX_VALUE,
+            fixTimeMs = System.currentTimeMillis(),
+        )
     }
 
     private fun createChannel() {
@@ -182,3 +179,9 @@ class NavLocationService : Service() {
         }
     }
 }
+
+/** shared fine-location gate for the tracker, the view model, and the map */
+internal fun Context.hasFineLocation(): Boolean =
+    androidx.core.content.ContextCompat.checkSelfPermission(
+        this, android.Manifest.permission.ACCESS_FINE_LOCATION,
+    ) == PackageManager.PERMISSION_GRANTED

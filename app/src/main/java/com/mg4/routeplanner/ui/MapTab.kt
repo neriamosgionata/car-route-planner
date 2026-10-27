@@ -125,6 +125,7 @@ import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
 import com.mg4.routeplanner.RouteState
 import com.mg4.routeplanner.data.toCharger
+import com.mg4.routeplanner.location.hasFineLocation
 import com.mg4.routeplanner.route.PlanResult
 
 private const val OSM_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
@@ -400,9 +401,7 @@ fun MapTab(vm: PlanViewModel) {
     fun myLocationOrAskPermission(thenApply: Boolean) {
         applyAfterPermission = thenApply
         val granted = try {
-            androidx.core.content.ContextCompat.checkSelfPermission(
-                context, android.Manifest.permission.ACCESS_FINE_LOCATION
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            context.hasFineLocation()
         } catch (_: Exception) {
             false
         }
@@ -527,9 +526,7 @@ fun MapTab(vm: PlanViewModel) {
         }
     }
 
-    // navigating: follow the car (GPS position when live, OBD projection as
-    // the bridge when GPS is held or never arrived), zoomed + tilted like a
-    // satnav; pauses while the user touches the map
+    // navigating: follow the car, zoomed + tilted like a satnav
     var followActive by remember { mutableStateOf(false) }
     var userMoved by remember { mutableStateOf(false) }
     var lastGps by remember { mutableStateOf<Pair<Double, Double>?>(null) }
@@ -554,29 +551,38 @@ fun MapTab(vm: PlanViewModel) {
                 continue
             }
             val nowMs = System.currentTimeMillis()
-            val gpsLive = com.mg4.routeplanner.location.NavLocationService.isNavFixLive(
-                nowMs, com.mg4.routeplanner.RouteState.navFixTimeMs,
-            ) && com.mg4.routeplanner.RouteState.navAccuracyM <= GPS_MAX_ACCURACY_M
+            // single volatile read per tick: coordinates, accuracy, and age
+            // always belong to the same fix
+            val fix = com.mg4.routeplanner.RouteState.navFix
+            val gpsLive = fix != null &&
+                com.mg4.routeplanner.location.NavLocationService.isNavFixLive(nowMs, fix.fixTimeMs) &&
+                fix.accuracyM <= GPS_MAX_ACCURACY_M
+            // one route scan per tick serves rendering and the trigger
+            val projection = if (fix != null && gpsLive) {
+                nearestProjection(p.points, fix.lat, fix.lon)
+            } else {
+                null
+            }
             val pos: CarPosition? = run {
-                if (gpsLive) {
-                    val flat = com.mg4.routeplanner.RouteState.navLat to com.mg4.routeplanner.RouteState.navLon
-                    // snap to the corridor for rendering; raw GPS once truly departed
-                    val d = distanceToRouteMeters(p.points, flat.first, flat.second)
-                    val snapped = nearestRoutePoint(p.points, flat.first, flat.second)
-                    val at = if (snapped != null && d != null && d <= GPS_SNAP_M) snapped else flat
+                if (fix != null && gpsLive) {
+                    val at = if (projection != null && projection.second <= GPS_SNAP_M) {
+                        projection.first
+                    } else {
+                        fix.lat to fix.lon
+                    }
                     lastGps?.let { prev ->
                         if (com.mg4.routeplanner.data.GeoTools.distanceKm(
                                 prev.first, prev.second, at.first, at.second,
                             ) * 1000.0 >= 5.0
                         ) {
-                            lastGpsBearing = bearingDeg(prev.first, prev.second, at.first, at.second)
+                            lastGpsBearing = com.mg4.routeplanner.data.GeoTools.bearingDeg(
+                                prev.first, prev.second, at.first, at.second,
+                            )
                         }
                     }
                     lastGps = at
                     CarPosition(at.first, at.second, lastGpsBearing)
                 } else {
-                    // GPS held or never arrived: frozen last fix, else the OBD
-                    // projection bridge (which owns its own hide rule below)
                     lastGps?.let { CarPosition(it.first, it.second, lastGpsBearing) }
                         ?: if (!obdConnected && com.mg4.routeplanner.obd.ObdState.tripKmDriven < 0.5) {
                             null
@@ -589,43 +595,26 @@ fun MapTab(vm: PlanViewModel) {
                 hideCar(map)
                 continue
             }
-            // sustained off-route driving re-plans from the GPS fix; any
-            // return or standstill restarts the counter (brief pull-offs
-            // never fire it)
-            val gpsOffM = if (gpsLive) {
-                distanceToRouteMeters(p.points, com.mg4.routeplanner.RouteState.navLat, com.mg4.routeplanner.RouteState.navLon)
-            } else {
-                null
-            }
-            if (gpsOffM == null) {
+            val gpsOffM = projection?.second
+            val f = fix
+            if (gpsOffM == null || f == null) {
                 deviationTrigger.reset()
             } else {
                 val obdSpeed = com.mg4.routeplanner.obd.ObdState.readings.value.speedKmh
-                // moving from the OBD speedometer when connected, else from
-                // GPS displacement between fixes (a stationary car never fires)
                 val gpsMoving = run {
                     val prev = lastMotionFix
-                    lastMotionFix = Triple(
-                        com.mg4.routeplanner.RouteState.navLat,
-                        com.mg4.routeplanner.RouteState.navLon,
-                        nowMs,
-                    )
+                    lastMotionFix = Triple(f.lat, f.lon, nowMs)
                     prev == null || run {
                         val dtSec = ((nowMs - prev.third) / 1000.0).coerceAtLeast(0.5)
                         com.mg4.routeplanner.data.GeoTools.distanceKm(
-                            prev.first, prev.second,
-                            com.mg4.routeplanner.RouteState.navLat,
-                            com.mg4.routeplanner.RouteState.navLon,
+                            prev.first, prev.second, f.lat, f.lon,
                         ) * 1000.0 / dtSec > 1.5
                     }
                 }
                 val moving = (obdConnected && obdSpeed != null &&
                     obdSpeed > com.mg4.routeplanner.obd.ObdState.MOVING_SPEED_KMH) || gpsMoving
                 if (deviationTrigger.update(gpsOffM > DEVIATION_THRESHOLD_M, moving)) {
-                    vm.requestDeviationReplan(
-                        com.mg4.routeplanner.RouteState.navLat,
-                        com.mg4.routeplanner.RouteState.navLon,
-                    )
+                    vm.requestDeviationReplan(f.lat, f.lon)
                 }
             }
             placeCar(map, pos)
@@ -875,8 +864,9 @@ fun MapTab(vm: PlanViewModel) {
                 .onSizeChanged { topUiHeightPx = it.height },
         ) {
             if (navigating && plan != null) {
-                key(navUiTick) {
-                    NavDrivingCard(plan = plan!!)
+                val p = plan
+                if (p != null) {
+                    NavDrivingCard(plan = p, paused = userMoved, tick = navUiTick)
                 }
             } else {
             OutlinedTextField(
@@ -1625,13 +1615,10 @@ private fun SoCBadge(soc: Double) {
  * map, under the search bar (the bottom sheet no longer lists them).
  */
 
-/**
- * Driving status card shown at the top while navigating (R7): live ETA,
- * remaining distance, next stop, GPS state, and re-plan state. The caller
- * re-composes it on the follow tick so the ETA counts down while driving.
- */
 @Composable
-private fun NavDrivingCard(plan: PlanResult) {
+private fun NavDrivingCard(plan: PlanResult, paused: Boolean, tick: Int) {
+    val context = LocalContext.current
+    val timeFormat = remember { android.text.format.DateFormat.getTimeFormat(context) }
     val drivenKm = com.mg4.routeplanner.obd.ObdState.tripKmDriven
     val remainingKm = (plan.distanceKm - drivenKm).coerceAtLeast(0.0)
     val remainingMin = if (plan.distanceKm > 0) {
@@ -1639,13 +1626,16 @@ private fun NavDrivingCard(plan: PlanResult) {
     } else {
         plan.durationMinutes
     }
-    val eta = android.text.format.DateFormat.getTimeFormat(LocalContext.current)
-        .format(java.util.Date(System.currentTimeMillis() + (remainingMin * 60_000).toLong()))
+    // tick re-composes this card on the follow rhythm so the ETA counts down
+    val eta = timeFormat.format(
+        java.util.Date(System.currentTimeMillis() + (remainingMin * 60_000).toLong() + tick * 0),
+    )
     val nextStop = plan.stops.firstOrNull { it.distanceFromStartKm > drivenKm }
+    val fix = com.mg4.routeplanner.RouteState.navFix
     val nowMs = System.currentTimeMillis()
-    val everFix = com.mg4.routeplanner.RouteState.navFixTimeMs > 0
-    val gpsLive = com.mg4.routeplanner.location.NavLocationService.isNavFixLive(
-        nowMs, com.mg4.routeplanner.RouteState.navFixTimeMs,
+    val everFix = fix != null
+    val gpsLive = fix != null && com.mg4.routeplanner.location.NavLocationService.isNavFixLive(
+        nowMs, fix.fixTimeMs,
     )
     val replanStatus = com.mg4.routeplanner.RouteState.navReplanStatus
     Card(
@@ -1675,9 +1665,11 @@ private fun NavDrivingCard(plan: PlanResult) {
                 maxLines = 1,
             )
             val status: Pair<String, Boolean>? = when {
-                replanStatus == "active" -> "Re-planning route…" to false
-                replanStatus.startsWith("failed-") ->
-                    "Re-plan failed (${replanStatus.removePrefix("failed-")}) — keeping current route" to true
+                replanStatus == com.mg4.routeplanner.NavReplanStatus.ACTIVE ->
+                    "Re-planning route…" to false
+                replanStatus == com.mg4.routeplanner.NavReplanStatus.FAILED ->
+                    "Re-plan failed (${com.mg4.routeplanner.RouteState.navReplanError ?: "retrying later"})" to true
+                paused -> "Follow paused · map is free to explore" to false
                 !everFix -> "Waiting for GPS fix…" to false
                 !gpsLive -> "GPS signal held · showing last position" to false
                 else -> null

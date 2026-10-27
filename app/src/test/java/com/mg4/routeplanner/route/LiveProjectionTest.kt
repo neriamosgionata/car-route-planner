@@ -72,8 +72,6 @@ class LiveProjectionTest {
 
     @Test
     fun `a swapped plan projects from the offset, not the trip odometer`() {
-        // trip odometer reads 125 km but the swapped plan restarts at zero
-        // there: identical to a fresh plan 25 km in, instead of past-the-end
         val fresh = LiveProjection.project(plan(), vehicle, cal, 80.0, 100.0, 0.0, 25.0, 100.0)!!
         val swapped = LiveProjection.project(
             plan(), vehicle, cal, 80.0, 100.0, 0.0, 125.0, 100.0, kmOffset = 100.0,

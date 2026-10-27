@@ -13,6 +13,8 @@ import com.mg4.routeplanner.data.net.NetClient
 import com.mg4.routeplanner.data.net.OcmClient
 import com.mg4.routeplanner.data.net.OsrmClient
 import com.mg4.routeplanner.data.net.WeatherClient
+import com.mg4.routeplanner.location.hasFineLocation
+import com.mg4.routeplanner.NavReplanStatus
 import com.mg4.routeplanner.route.PlanResult
 import com.mg4.routeplanner.route.RoutePlanner
 import kotlinx.coroutines.Dispatchers
@@ -156,8 +158,8 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
      *  The UI polls RouteState.navigating (car app can also flip it). */
     fun startNavigation() {
         RouteState.navigating = true
-        RouteState.navReplanStatus = "idle"
-        // GPS tracking is permission-gated; denied means the OBD arrow path
+        RouteState.navReplanStatus = NavReplanStatus.IDLE
+        RouteState.navReplanError = null
         if (hasFineLocation()) {
             com.mg4.routeplanner.location.NavLocationService.start(getApplication())
         }
@@ -170,19 +172,18 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
 
     /**
      * Deviation re-plan from a GPS fix (U4): runs without the OBD service, so
-     * it works with or without a dongle. Shares the in-flight guard with the
-     * energy re-plan path; the swap carries the same identity guard and the
-     * projection rebase as a service re-plan.
+     * it works with or without a dongle.
      */
     fun requestDeviationReplan(lat: Double, lon: Double) {
         val s = _state.value
         val active = RouteState.plan ?: return
         if (!RouteState.navigating || RouteState.replanInFlight) return
         RouteState.replanInFlight = true
-        RouteState.navReplanStatus = "active"
+        RouteState.navReplanStatus = NavReplanStatus.ACTIVE
+        RouteState.navReplanError = null
         viewModelScope.launch {
             try {
-                val soc = com.mg4.routeplanner.obd.ObdState.liveSocFraction()
+                val socFraction = com.mg4.routeplanner.obd.ObdState.liveSocFraction()
                     ?: predictedSocAt(active.points, lat, lon)
                     ?: return@launch
                 val net = NetClient()
@@ -200,7 +201,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                 planner.setBatteryTempC(com.mg4.routeplanner.obd.ObdState.livePackTempC())
                 val result = withContext(Dispatchers.IO) {
                     planner.plan(
-                        lat, lon, active.endLat, active.endLon, soc,
+                        lat, lon, active.endLat, active.endLon, socFraction,
                         maxChargeSoc = RouteState.maxChargeSoc,
                         arrivalBufferSoc = RouteState.arrivalBufferSoc,
                         chargerArrivalSoc = RouteState.chargerArrivalSoc,
@@ -209,13 +210,15 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                 if (RouteState.navigating && RouteState.plan?.points === active.points) {
                     RouteState.plan = result
                     RouteState.planKmOffset = com.mg4.routeplanner.obd.ObdState.tripKmDriven
-                    RouteState.planAnchorSoc = soc * 100.0 // percent, like the trip anchor
-                    RouteState.navReplanStatus = "idle"
+                    RouteState.planAnchorSoc = socFraction * 100.0 // percent, like the trip anchor
+                    RouteState.navReplanStatus = NavReplanStatus.IDLE
+                    RouteState.navReplanError = null
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                RouteState.navReplanStatus = "failed-replan"
+                RouteState.navReplanStatus = NavReplanStatus.FAILED
+                RouteState.navReplanError = e.message?.take(80)
             } finally {
                 RouteState.replanInFlight = false
             }
@@ -223,10 +226,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun hasFineLocation(): Boolean =
-        androidx.core.content.ContextCompat.checkSelfPermission(
-            getApplication(),
-            android.Manifest.permission.ACCESS_FINE_LOCATION,
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        getApplication<Application>().hasFineLocation()
 
     fun plan() {
         val s = _state.value
