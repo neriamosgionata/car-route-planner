@@ -188,6 +188,18 @@ class MapMathTest {
     }
 
     @Test
+    fun `nearest route point projects onto the segment`() {
+        val p = nearestRoutePoint(northRoute(), 47.05, 8.0025)!!
+        assertEquals(47.05, p.first, 1e-6)
+        assertEquals(8.0, p.second, 1e-6)
+    }
+
+    @Test
+    fun `nearest route point needs at least two points`() {
+        assertNull(nearestRoutePoint(listOf(routePoint()), 47.0, 8.0))
+    }
+
+    @Test
     fun `the trigger fires on sustained deviation while moving`() {
         val trigger = DeviationTrigger()
         assertEquals(false, trigger.update(offRoute = true, moving = true))
