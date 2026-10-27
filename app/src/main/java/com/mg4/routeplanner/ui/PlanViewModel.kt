@@ -13,6 +13,9 @@ import com.mg4.routeplanner.data.net.NetClient
 import com.mg4.routeplanner.data.net.OcmClient
 import com.mg4.routeplanner.data.net.OsrmClient
 import com.mg4.routeplanner.data.net.WeatherClient
+import com.mg4.routeplanner.location.hasFineLocation
+import com.mg4.routeplanner.NavReplanStatus
+import com.mg4.routeplanner.sanitizedReplanError
 import com.mg4.routeplanner.route.PlanResult
 import com.mg4.routeplanner.route.RoutePlanner
 import kotlinx.coroutines.Dispatchers
@@ -155,12 +158,93 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
      *  false→true edge, resets the trip anchor and starts live projection.
      *  The UI polls RouteState.navigating (car app can also flip it). */
     fun startNavigation() {
+        RouteState.navTripId++
         RouteState.navigating = true
+        RouteState.clearPlanFrame()
+        RouteState.navReplanStatus = NavReplanStatus.IDLE
+        RouteState.navReplanError = null
+        if (hasFineLocation()) {
+            com.mg4.routeplanner.location.NavLocationService.start(getApplication())
+        }
+    }
+
+    /** Late permission grant while navigating: start GPS tracking now. */
+    fun onLocationPermissionGranted() {
+        if (RouteState.navigating && hasFineLocation()) {
+            com.mg4.routeplanner.location.NavLocationService.start(getApplication())
+        }
     }
 
     fun stopNavigation() {
         RouteState.navigating = false
+        com.mg4.routeplanner.location.NavLocationService.stop(getApplication())
     }
+
+    /**
+     * Deviation re-plan from a GPS fix (U4): runs without the OBD service, so
+     * it works with or without a dongle.
+     */
+    fun requestDeviationReplan(lat: Double, lon: Double) {
+        val active = RouteState.plan ?: return
+        if (!RouteState.navigating) return
+        if (!RouteState.replanInFlight.compareAndSet(false, true)) return
+        RouteState.navReplanStatus = NavReplanStatus.ACTIVE
+        RouteState.navReplanError = null
+        val capturedTrip = RouteState.navTripId
+        val s = _state.value
+        viewModelScope.launch {
+            try {
+                val socFraction = com.mg4.routeplanner.obd.ObdState.liveSocFraction()
+                    ?: predictedSocAt(active.points, lat, lon)
+                    ?: return@launch
+                val net = NetClient()
+                val planner = RoutePlanner(
+                    vehicle = s.vehicle,
+                    calibration = calibration,
+                    osrm = OsrmClient(net),
+                    elevation = ElevationClient(net),
+                    weatherClient = WeatherClient(net),
+                    ocm = com.mg4.routeplanner.data.ChargerSourcing.create(getApplication(), net),
+                    label = "replan",
+                    roadMode = active.usedRoadMode,
+                )
+                planner.setLiveConsumptionFactor(currentLiveFactor() ?: 1.0)
+                planner.setBatteryTempC(com.mg4.routeplanner.obd.ObdState.livePackTempC())
+                val result = withContext(Dispatchers.IO) {
+                    planner.plan(
+                        lat, lon, active.endLat, active.endLon, socFraction,
+                        maxChargeSoc = RouteState.maxChargeSoc,
+                        arrivalBufferSoc = RouteState.arrivalBufferSoc,
+                        chargerArrivalSoc = RouteState.chargerArrivalSoc,
+                    )
+                }
+                if (RouteState.navigating && RouteState.navTripId == capturedTrip &&
+                    RouteState.plan?.points === active.points
+                ) {
+                    RouteState.plan = result
+                    RouteState.rebasePlanFrame(
+                        com.mg4.routeplanner.obd.ObdState.tripKmDriven,
+                        socFraction * 100.0, // percent, like the trip anchor
+                    )
+                    RouteState.navReplanStatus = NavReplanStatus.IDLE
+                    RouteState.navReplanError = null
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                RouteState.navReplanStatus = NavReplanStatus.FAILED
+                RouteState.navReplanError = sanitizedReplanError(e)
+            } finally {
+                RouteState.replanInFlight.set(false)
+                if (RouteState.navReplanStatus == NavReplanStatus.ACTIVE) {
+                    RouteState.navReplanStatus = NavReplanStatus.IDLE
+                }
+            }
+        }
+    }
+
+    private fun hasFineLocation(): Boolean =
+        getApplication<Application>().hasFineLocation()
 
     fun plan() {
         val s = _state.value

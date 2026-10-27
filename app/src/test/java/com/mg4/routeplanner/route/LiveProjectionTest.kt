@@ -71,6 +71,16 @@ class LiveProjectionTest {
     // --- project ---
 
     @Test
+    fun `a swapped plan projects from the offset, not the trip odometer`() {
+        val fresh = LiveProjection.project(plan(), vehicle, cal, 80.0, 100.0, 0.0, 25.0, 100.0)!!
+        val swapped = LiveProjection.project(
+            plan(), vehicle, cal, 80.0, 100.0, 0.0, 125.0, 100.0, kmOffset = 100.0,
+        )!!
+        assertEquals(fresh.arrivalSoc, swapped.arrivalSoc, 1e-9)
+        assertEquals(fresh.durationMinutes, swapped.durationMinutes, 1e-9)
+    }
+
+    @Test
     fun `no stops left projects final arrival and ETA`() {
         val p = LiveProjection.project(plan(), vehicle, cal, 80.0, 100.0, 0.0, 25.0, 100.0)!!
         assertEquals(0.2, p.arrivalSoc, 1e-9)
@@ -206,6 +216,24 @@ class LiveProjectionTest {
             points = (0..5).map { routePoint(cumulativeKm = it * 5.0, soc = 0.5) },
         )
         assertNull(LiveProjection.liveFactor(flat, 50.0, 0.0, 25.0, 40.0))
+    }
+
+    @Test
+    fun `factor shifts history by the plan offset`() {
+        val freshHistory = listOf(ObdState.SocSample(20.0, 84.0))
+        val fresh = LiveProjection.liveFactor(plan(), 100.0, 0.0, 25.0, 80.0, freshHistory)!!
+        // same trip in trip-frame kilometres after a swap at 100 km
+        val tripHistory = listOf(ObdState.SocSample(120.0, 84.0))
+        val shifted = LiveProjection.liveFactor(
+            plan(), 100.0, 0.0, 125.0, 80.0, tripHistory, kmOffset = 100.0,
+        )!!
+        assertEquals(fresh, shifted, 1e-9)
+        // pre-swap samples shift below zero and are ignored: trip-wide factor
+        val preSwap = listOf(ObdState.SocSample(90.0, 90.0))
+        val noWindow = LiveProjection.liveFactor(
+            plan(), 100.0, 0.0, 125.0, 80.0, preSwap, kmOffset = 100.0,
+        )!!
+        assertEquals(0.8888888888888888, noWindow, 1e-9)
     }
 
     @Test

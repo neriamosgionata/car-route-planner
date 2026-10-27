@@ -75,6 +75,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
@@ -84,6 +85,10 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -120,6 +125,7 @@ import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
 import com.mg4.routeplanner.RouteState
 import com.mg4.routeplanner.data.toCharger
+import com.mg4.routeplanner.location.hasFineLocation
 import com.mg4.routeplanner.route.PlanResult
 
 private const val OSM_STYLE_URL = "https://tiles.openfreemap.org/styles/liberty"
@@ -279,6 +285,7 @@ fun MapTab(vm: PlanViewModel) {
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
+            vm.onLocationPermissionGranted()
             locateMe()
             if (applyAfterPermission) {
                 applyMyLocationToPick()
@@ -395,9 +402,7 @@ fun MapTab(vm: PlanViewModel) {
     fun myLocationOrAskPermission(thenApply: Boolean) {
         applyAfterPermission = thenApply
         val granted = try {
-            androidx.core.content.ContextCompat.checkSelfPermission(
-                context, android.Manifest.permission.ACCESS_FINE_LOCATION
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            context.hasFineLocation()
         } catch (_: Exception) {
             false
         }
@@ -522,26 +527,96 @@ fun MapTab(vm: PlanViewModel) {
         }
     }
 
-    // navigating: follow the car along the route (position from driven km),
-    // zoomed + tilted like a satnav; pauses while the user touches the map
+    // navigating: follow the car, zoomed + tilted like a satnav
     var followActive by remember { mutableStateOf(false) }
     var userMoved by remember { mutableStateOf(false) }
+    var lastGps by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+    var lastGpsBearing by remember { mutableStateOf(0.0) }
+    var navUiTick by remember { mutableStateOf(0) }
+    val deviationTrigger = remember { DeviationTrigger() }
+    var lastMotionFix by remember { mutableStateOf<Triple<Double, Double, Long>?>(null) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(2000)
+            navUiTick++
             val p = plan
             val nav = navigating
             val obdConnected = com.mg4.routeplanner.obd.ObdState.readings.value.connected
             val map = maplibreMap
             if (map == null) continue
-            if (!nav || p == null || (!obdConnected && com.mg4.routeplanner.obd.ObdState.tripKmDriven < 0.5)) {
+            if (!nav || p == null) {
+                lastGps = null
+                lastMotionFix = null
+                deviationTrigger.reset()
                 hideCar(map)
                 continue
             }
-            val pos = carPositionAtKm(p, com.mg4.routeplanner.obd.ObdState.tripKmDriven)
+            val nowMs = System.currentTimeMillis()
+            // single volatile read per tick: coordinates, accuracy, and age
+            // always belong to the same fix
+            val fix = com.mg4.routeplanner.RouteState.navFix
+            val gpsLive = fix != null &&
+                com.mg4.routeplanner.location.NavLocationService.isNavFixLive(nowMs, fix.fixTimeMs) &&
+                fix.accuracyM <= GPS_MAX_ACCURACY_M
+            // one route scan per tick serves rendering and the trigger
+            val projection = if (fix != null && gpsLive) {
+                nearestProjection(p.points, fix.lat, fix.lon)
+            } else {
+                null
+            }
+            val pos: CarPosition? = run {
+                if (fix != null && gpsLive) {
+                    val at = if (projection != null && projection.second <= GPS_SNAP_M) {
+                        projection.first
+                    } else {
+                        fix.lat to fix.lon
+                    }
+                    lastGps?.let { prev ->
+                        if (com.mg4.routeplanner.data.GeoTools.distanceKm(
+                                prev.first, prev.second, at.first, at.second,
+                            ) * 1000.0 >= 5.0
+                        ) {
+                            lastGpsBearing = com.mg4.routeplanner.data.GeoTools.bearingDeg(
+                                prev.first, prev.second, at.first, at.second,
+                            )
+                        }
+                    }
+                    lastGps = at
+                    CarPosition(at.first, at.second, lastGpsBearing)
+                } else {
+                    lastGps?.let { CarPosition(it.first, it.second, lastGpsBearing) }
+                        ?: if (!obdConnected && com.mg4.routeplanner.obd.ObdState.tripKmDriven < 0.5) {
+                            null
+                        } else {
+                            carPositionAtKm(p, com.mg4.routeplanner.obd.ObdState.tripKmDriven)
+                        }
+                }
+            }
             if (pos == null) {
                 hideCar(map)
                 continue
+            }
+            val gpsOffM = projection?.second
+            val f = fix
+            if (gpsOffM == null || f == null) {
+                deviationTrigger.reset()
+            } else {
+                val obdSpeed = com.mg4.routeplanner.obd.ObdState.readings.value.speedKmh
+                val gpsMoving = run {
+                    val prev = lastMotionFix
+                    lastMotionFix = Triple(f.lat, f.lon, nowMs)
+                    prev == null || run {
+                        val dtSec = ((nowMs - prev.third) / 1000.0).coerceAtLeast(0.5)
+                        com.mg4.routeplanner.data.GeoTools.distanceKm(
+                            prev.first, prev.second, f.lat, f.lon,
+                        ) * 1000.0 / dtSec > 1.5
+                    }
+                }
+                val moving = (obdConnected && obdSpeed != null &&
+                    obdSpeed > com.mg4.routeplanner.obd.ObdState.MOVING_SPEED_KMH) || gpsMoving
+                if (deviationTrigger.update(gpsOffM > DEVIATION_THRESHOLD_M, moving)) {
+                    vm.requestDeviationReplan(f.lat, f.lon)
+                }
             }
             placeCar(map, pos)
             if (!userMoved && dragTarget == null) {
@@ -780,7 +855,8 @@ fun MapTab(vm: PlanViewModel) {
             MapOverlayUpdater(map = map, plan = plan, myLoc = myLoc)
         }
 
-        // search bar + suggestions + stops drawer (top)
+        // search bar + suggestions + stops drawer (top); while navigating the
+        // search UI steps aside for the driving card (R8)
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -788,6 +864,12 @@ fun MapTab(vm: PlanViewModel) {
                 .padding(12.dp)
                 .onSizeChanged { topUiHeightPx = it.height },
         ) {
+            if (navigating && plan != null) {
+                val p = plan
+                if (p != null) {
+                    NavDrivingCard(plan = p, paused = userMoved, tick = navUiTick)
+                }
+            } else {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -880,6 +962,7 @@ fun MapTab(vm: PlanViewModel) {
                     }
                 }
             }
+            } // end search UI; navigating shows NavDrivingCard instead
             // stops drawer: slides down from under the search bar; closing it
             // expands the bottom sheet so the plan summary is revealed
             AnimatedVisibility(
@@ -918,6 +1001,20 @@ fun MapTab(vm: PlanViewModel) {
             0.dp
         }
 
+        // while navigating the map belongs to driving: no charger toggle, and
+        // the location button becomes a re-center control visible only while
+        // paused (a persistent paused indicator lives on the driving card)
+        if (navigating && userMoved) {
+            FloatingActionButton(
+                onClick = { userMoved = false },
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(16.dp)
+                    .padding(top = 72.dp + stopsDrawerOffset),
+            ) {
+                Icon(Icons.Filled.MyLocation, contentDescription = "Re-center on car")
+            }
+        } else if (!navigating) {
         FloatingActionButton(
             onClick = { myLocationOrAskPermission(thenApply = false) },
             modifier = Modifier
@@ -959,6 +1056,7 @@ fun MapTab(vm: PlanViewModel) {
         ) {
             Icon(Icons.Filled.EvStation, contentDescription = "Toggle chargers")
         }
+        } // end non-navigating FABs; navigating hides both except re-center
 
         // charger popup card, anchored just above the tapped pin
         val popup = chargerPopup
@@ -1517,6 +1615,92 @@ private fun SoCBadge(soc: Double) {
  * Planned charging stops in a drawer that slides down from the top of the
  * map, under the search bar (the bottom sheet no longer lists them).
  */
+
+@Composable
+private fun NavDrivingCard(plan: PlanResult, paused: Boolean, tick: Int) {
+    val context = LocalContext.current
+    val timeFormat = remember { android.text.format.DateFormat.getTimeFormat(context) }
+    // plan-frame kilometres: a swapped plan restarts at zero — index it from
+    // the swap offset, not the trip odometer
+    val drivenKm = (com.mg4.routeplanner.obd.ObdState.tripKmDriven - com.mg4.routeplanner.RouteState.planKmOffset)
+        .coerceAtLeast(0.0)
+    val remainingKm = (plan.distanceKm - drivenKm).coerceAtLeast(0.0)
+    val remainingMin = if (plan.distanceKm > 0) {
+        plan.durationMinutes * remainingKm / plan.distanceKm
+    } else {
+        plan.durationMinutes
+    }
+    // tick re-composes this card on the follow rhythm so the ETA counts down
+    val eta = timeFormat.format(
+        java.util.Date(System.currentTimeMillis() + (remainingMin * 60_000).toLong() + tick * 0),
+    )
+    val nextStop = plan.stops.firstOrNull { it.distanceFromStartKm > drivenKm }
+    val fix = com.mg4.routeplanner.RouteState.navFix
+    val nowMs = System.currentTimeMillis()
+    val everFix = fix != null
+    val gpsLive = fix != null && com.mg4.routeplanner.location.NavLocationService.isNavFixLive(
+        nowMs, fix.fixTimeMs,
+    )
+    val replanStatus = com.mg4.routeplanner.RouteState.navReplanStatus
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "ETA $eta · ${remainingKm.toInt()} km left",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                )
+                Text(
+                    "${(plan.arrivalSoc * 100).toInt()}%",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Text(
+                nextStop?.let { "Next: ${it.name} · charge ${it.chargeMinutes.toInt()} min" }
+                    ?: "Direct route · no charging stops",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+            val status: Pair<String, Boolean>? = when {
+                replanStatus == com.mg4.routeplanner.NavReplanStatus.ACTIVE ->
+                    "Re-planning route…" to false
+                replanStatus == com.mg4.routeplanner.NavReplanStatus.FAILED ->
+                    "Re-plan failed (${com.mg4.routeplanner.RouteState.navReplanError ?: "retrying later"})" to true
+                paused -> "Follow paused · map is free to explore" to false
+                !everFix -> "Waiting for GPS fix…" to false
+                !gpsLive -> "GPS signal held · showing last position" to false
+                else -> null
+            }
+            if (status != null) {
+                val (text, isError) = status
+                Text(
+                    text,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isError) {
+                        MaterialTheme.colorScheme.onErrorContainer
+                    } else {
+                        MaterialTheme.colorScheme.tertiary
+                    },
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .semantics {
+                            liveRegion = LiveRegionMode.Polite
+                            contentDescription = text
+                        },
+                    maxLines = 2,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun StopsDrawer(
     stops: List<com.mg4.routeplanner.route.ChargingStop>,

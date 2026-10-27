@@ -73,8 +73,7 @@ internal fun bearingDeg(lat1: Double, lon1: Double, lat2: Double, lon2: Double):
 }
 
 /** web-mercator y for a latitude in degrees */
-internal fun mercY(latDeg: Double): Double =
-    Math.log(Math.tan(Math.PI / 4.0 + Math.toRadians(latDeg) / 2.0))
+internal fun mercY(latDeg: Double): Double =    Math.log(Math.tan(Math.PI / 4.0 + Math.toRadians(latDeg) / 2.0))
 
 /** inverse of [mercY] */
 internal fun invMercY(merc: Double): Double =
@@ -143,4 +142,119 @@ internal fun computeFitCamera(
         longitude = (minLon + maxLon) / 2.0,
         zoom = zoom,
     )
+}
+
+/** off-route distance in meters that starts the sustained-deviation counter */
+internal const val DEVIATION_THRESHOLD_M = 200.0
+
+/** consecutive over-threshold fixes while moving that fire the trigger */
+internal const val DEVIATION_CONSECUTIVE_FIXES = 3
+
+/** Nearest route segment projection for a fix, or null when fewer than two points. */
+internal fun nearestProjection(
+    points: List<com.mg4.routeplanner.route.RoutePoint>,
+    lat: Double,
+    lon: Double,
+): Pair<Pair<Double, Double>, Double>? {
+    if (points.size < 2) return null
+    val kx = Math.cos(Math.toRadians(lat)) * 111_320.0
+    val ky = 110_540.0
+    var best: Pair<Double, Double>? = null
+    var bestD = Double.MAX_VALUE
+    for (i in 0 until points.size - 1) {
+        val ax = points[i].longitude * kx
+        val ay = points[i].latitude * ky
+        val bx = points[i + 1].longitude * kx
+        val by = points[i + 1].latitude * ky
+        val px = lon * kx
+        val py = lat * ky
+        val dx = bx - ax
+        val dy = by - ay
+        val len2 = dx * dx + dy * dy
+        // zero-length segment (duplicate points): measure to the point itself
+        val t = if (len2 < 1e-9) 0.0 else ((px - ax) * dx + (py - ay) * dy) / len2
+        val tc = t.coerceIn(0.0, 1.0)
+        val cx = ax + dx * tc
+        val cy = ay + dy * tc
+        val d = Math.hypot(px - cx, py - cy)
+        if (d < bestD) {
+            bestD = d
+            best = Pair(cy / ky, cx / kx)
+        }
+    }
+    return best?.let { it to bestD }
+}
+
+/** Distance in meters from a fix to the nearest route segment, or null. */
+internal fun distanceToRouteMeters(
+    points: List<com.mg4.routeplanner.route.RoutePoint>,
+    lat: Double,
+    lon: Double,
+): Double? = nearestProjection(points, lat, lon)?.second
+
+/**
+ * Sustained-deviation trigger: fires once after the configured consecutive
+ * over-threshold fixes while moving, then stays quiet until [reset].
+ */
+internal class DeviationTrigger(
+    private val thresholdM: Double = DEVIATION_THRESHOLD_M,
+    private val requiredConsecutive: Int = DEVIATION_CONSECUTIVE_FIXES,
+) {
+    private var count = 0
+    private var fired = false
+
+    fun update(offRoute: Boolean, moving: Boolean): Boolean {
+        if (!offRoute || !moving) {
+            // rejoin or standstill re-arms: the next sustained departure
+            // fires again, including after a successful or failed re-plan
+            count = 0
+            fired = false
+            return false
+        }
+        count++
+        if (count >= requiredConsecutive && !fired) {
+            fired = true
+            return true
+        }
+        return false
+    }
+
+    fun reset() {
+        count = 0
+        fired = false
+    }
+}
+
+/** Nearest point on the route to a fix, or null. */
+internal fun nearestRoutePoint(
+    points: List<com.mg4.routeplanner.route.RoutePoint>,
+    lat: Double,
+    lon: Double,
+): Pair<Double, Double>? = nearestProjection(points, lat, lon)?.first
+
+/** fixes worse than this are never treated as live */
+internal const val GPS_MAX_ACCURACY_M = 50f
+
+/** render snapped to the corridor inside this distance; raw GPS beyond it */
+internal const val GPS_SNAP_M = 50.0
+
+/** Plan-predicted SoC at the route point nearest a fix, or null. */
+internal fun predictedSocAt(
+    points: List<com.mg4.routeplanner.route.RoutePoint>,
+    lat: Double,
+    lon: Double,
+): Double? {
+    if (points.isEmpty()) return null
+    val kx = Math.cos(Math.toRadians(lat)) * 111_320.0
+    val ky = 110_540.0
+    var best: com.mg4.routeplanner.route.RoutePoint? = null
+    var bestD = Double.MAX_VALUE
+    for (p in points) {
+        val d = Math.hypot((p.longitude - lon) * kx, (p.latitude - lat) * ky)
+        if (d < bestD) {
+            bestD = d
+            best = p
+        }
+    }
+    return best?.soc
 }

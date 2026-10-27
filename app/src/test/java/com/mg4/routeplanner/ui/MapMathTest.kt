@@ -162,4 +162,114 @@ class MapMathTest {
         )
         assertNotNull(fit)
     }
+
+    // --- deviation ---
+
+    private fun northRoute() = listOf(
+        routePoint(lat = 47.0, lon = 8.0, cumulativeKm = 0.0, soc = 1.0),
+        routePoint(lat = 47.1, lon = 8.0, cumulativeKm = 11.1, soc = 0.9),
+    )
+
+    @Test
+    fun `a fix on the route measures zero`() {
+        assertEquals(0.0, distanceToRouteMeters(northRoute(), 47.05, 8.0)!!, 1e-6)
+    }
+
+    @Test
+    fun `a fix east of a northbound segment measures its offset`() {
+        // 0.0025 deg lon at 47.05 N ≈ 190 m
+        assertEquals(190.0, distanceToRouteMeters(northRoute(), 47.05, 8.0025)!!, 15.0)
+    }
+
+    @Test
+    fun `distance needs at least two points`() {
+        assertNull(distanceToRouteMeters(listOf(routePoint()), 47.0, 8.0))
+        assertNull(distanceToRouteMeters(emptyList(), 47.0, 8.0))
+    }
+
+    @Test
+    fun `nearest route point projects onto the segment`() {
+        val p = nearestRoutePoint(northRoute(), 47.05, 8.0025)!!
+        assertEquals(47.05, p.first, 1e-6)
+        assertEquals(8.0, p.second, 1e-6)
+    }
+
+    @Test
+    fun `nearest route point needs at least two points`() {
+        assertNull(nearestRoutePoint(listOf(routePoint()), 47.0, 8.0))
+    }
+
+    @Test
+    fun `rejoining re-arms the trigger for the next departure`() {
+        val trigger = DeviationTrigger()
+        repeat(3) { trigger.update(offRoute = true, moving = true) }
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(false, trigger.update(offRoute = false, moving = true))
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(true, trigger.update(offRoute = true, moving = true))
+    }
+
+    @Test
+    fun `nearest projection clamps to segment endpoints`() {
+        val pts = listOf(
+            routePoint(lat = 47.0, lon = 8.0, cumulativeKm = 0.0, soc = 1.0),
+            routePoint(lat = 47.1, lon = 8.0, cumulativeKm = 11.1, soc = 0.9),
+        )
+        val before = nearestRoutePoint(pts, 46.9, 8.0)!!
+        assertEquals(47.0, before.first, 1e-9)
+        val after = nearestRoutePoint(pts, 47.2, 8.0)!!
+        assertEquals(47.1, after.first, 1e-9)
+        assertEquals(0.0, distanceToRouteMeters(pts, 47.05, 8.0)!!, 1e-6)
+    }
+
+    @Test
+    fun `predicted soc comes from the nearest route point`() {
+        val pts = listOf(
+            routePoint(lat = 47.0, lon = 8.0, cumulativeKm = 0.0, soc = 0.9),
+            routePoint(lat = 47.1, lon = 8.0, cumulativeKm = 11.1, soc = 0.8),
+        )
+        assertEquals(0.8, predictedSocAt(pts, 47.09, 8.001)!!, 1e-9)
+        assertNull(predictedSocAt(emptyList(), 47.0, 8.0))
+    }
+
+    @Test
+    fun `the trigger fires on sustained deviation while moving`() {
+        val trigger = DeviationTrigger()
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(true, trigger.update(offRoute = true, moving = true))
+    }
+
+    @Test
+    fun `a rejoining excursion never triggers`() {
+        val trigger = DeviationTrigger()
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(false, trigger.update(offRoute = false, moving = true))
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        assertEquals(false, trigger.update(offRoute = false, moving = true))
+    }
+
+    @Test
+    fun `a stationary car far off-route never triggers`() {
+        val trigger = DeviationTrigger()
+        repeat(10) {
+            assertEquals(false, trigger.update(offRoute = true, moving = false))
+        }
+    }
+
+    @Test
+    fun `the trigger fires once until reset`() {
+        val trigger = DeviationTrigger()
+        trigger.update(offRoute = true, moving = true)
+        trigger.update(offRoute = true, moving = true)
+        assertEquals(true, trigger.update(offRoute = true, moving = true))
+        assertEquals(false, trigger.update(offRoute = true, moving = true))
+        trigger.reset()
+        trigger.update(offRoute = true, moving = true)
+        trigger.update(offRoute = true, moving = true)
+        assertEquals(true, trigger.update(offRoute = true, moving = true))
+    }
 }
