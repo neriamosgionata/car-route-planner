@@ -36,6 +36,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         val maxChargeSoc: Float = 0.80f,
         val arrivalBufferSoc: Float = 0.10f,
         val chargerArrivalSoc: Float = RouteState.DEFAULT_CHARGER_ARRIVAL_SOC.toFloat(),
+        val roadMode: com.mg4.routeplanner.route.RoadMode = com.mg4.routeplanner.route.RoadMode.BOTH,
         val plan: PlanResult? = null,
         val error: String? = null,
         val busy: Boolean = false,
@@ -47,6 +48,13 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     private val calibration = CalibrationStore(app)
+    private val roadModeStore = com.mg4.routeplanner.data.RoadModeStore(app)
+
+    init {
+        val mode = roadModeStore.roadMode
+        RouteState.roadMode = mode
+        _state.value = _state.value.copy(roadMode = mode)
+    }
 
     fun setVehicle(id: String) {
         RouteState.vehicleId = id
@@ -62,6 +70,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         val maxChargeSoc: Float,
         val arrivalBufferSoc: Float,
         val chargerArrivalSoc: Float,
+        val roadMode: com.mg4.routeplanner.route.RoadMode,
     )
 
     private fun clearPlanState() {
@@ -130,6 +139,13 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         _state.value = _state.value.copy(chargerArrivalSoc = v)
     }
 
+    fun setRoadMode(mode: com.mg4.routeplanner.route.RoadMode) {
+        _state.value = _state.value.copy(roadMode = mode, error = null, plan = null)
+        RouteState.roadMode = mode
+        com.mg4.routeplanner.data.RoadModeStore(getApplication()).roadMode = mode
+        clearPlanState()
+    }
+
     fun clearRoute() {
         _state.value = _state.value.copy(plan = null)
         clearPlanState()
@@ -166,7 +182,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
         // snapshot the requested inputs; drop the result if the user edits them mid-plan
         val requested = PlanRequest(
             startLat, startLon, endLat, endLon,
-            startSoc, s.maxChargeSoc, s.arrivalBufferSoc, s.chargerArrivalSoc,
+            startSoc, s.maxChargeSoc, s.arrivalBufferSoc, s.chargerArrivalSoc, s.roadMode,
         )
         viewModelScope.launch {
             try {
@@ -179,6 +195,7 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                     weatherClient = WeatherClient(net),
                     ocm = com.mg4.routeplanner.data.ChargerSourcing.create(getApplication(), net),
                     label = "plan",
+                    roadMode = s.roadMode,
                 )
                 planner.onProgress = { stage ->
                     _state.value = _state.value.copy(progress = stage)
@@ -203,7 +220,8 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
                 now.startSoc != s.startSoc ||
                 now.maxChargeSoc != requested.maxChargeSoc ||
                 now.arrivalBufferSoc != requested.arrivalBufferSoc ||
-                now.chargerArrivalSoc != requested.chargerArrivalSoc
+                now.chargerArrivalSoc != requested.chargerArrivalSoc ||
+                now.roadMode != requested.roadMode
             if (stale) {
                 // inputs changed mid-plan: discard the result but release the loader
                 _state.value = _state.value.copy(busy = false, progress = "")

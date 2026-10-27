@@ -11,7 +11,13 @@ import com.mg4.routeplanner.data.net.WeatherResponse
  */
 
 interface RouteFetcher {
-    suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute
+    suspend fun route(
+        startLat: Double,
+        startLon: Double,
+        endLat: Double,
+        endLon: Double,
+        mode: RoadMode = RoadMode.BOTH,
+    ): OsrmRoute
 }
 
 /**
@@ -32,11 +38,24 @@ interface MatrixFetcher {
     suspend fun table(
         sources: List<Pair<Double, Double>>,
         destinations: List<Pair<Double, Double>>,
+        mode: RoadMode = RoadMode.BOTH,
     ): OsrmMatrix
 
     companion object {
         /** OSRM rejects table requests over 100 coordinates (101 → TooBig). */
         const val MAX_COORDINATES = 100
+    }
+}
+
+/**
+ * Which road modes the configured backend can serve (R11). Production reads
+ * the gateway's `/profiles`; fakes default to serving everything.
+ */
+interface RoadModeSupport {
+    suspend fun supportedModes(): Set<RoadMode>
+
+    companion object {
+        val ALL: Set<RoadMode> = RoadMode.entries.toSet()
     }
 }
 

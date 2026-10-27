@@ -1,6 +1,7 @@
 package com.mg4.routeplanner
 
 import com.mg4.routeplanner.route.PlanResult
+import com.mg4.routeplanner.route.RoadMode
 
 /**
  * Process-wide shared state between the phone UI and the Android Auto service
@@ -32,4 +33,8 @@ object RouteState {
     /** min SoC the car should arrive at a charging stop with */
     @Volatile
     var chargerArrivalSoc: Double = DEFAULT_CHARGER_ARRIVAL_SOC
+
+    /** selected road mode (Both/Highway/Normal); read by plans and re-plans */
+    @Volatile
+    var roadMode: RoadMode = RoadMode.BOTH
 }

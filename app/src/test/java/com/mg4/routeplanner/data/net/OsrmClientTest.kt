@@ -159,6 +159,72 @@ class OsrmClientTest {
         assertTrue(error is IllegalStateException)
         assertTrue(error!!.message!!.contains("TooBig"))
     }
+
+    @Test
+    fun `each mode builds its profile path and normal adds the exclusion`() = runTest {
+        val body = """{"code":"Ok","routes":[{"distance":1000.0,"duration":60.0,"geometry":"abc"}]}"""
+        repeat(3) { server.enqueue(MockResponse().setBody(body)) }
+
+        client.route(47.0, 8.0, 48.0, 9.0, com.mg4.routeplanner.route.RoadMode.BOTH)
+        client.route(47.0, 8.0, 48.0, 9.0, com.mg4.routeplanner.route.RoadMode.HIGHWAY)
+        client.route(47.0, 8.0, 48.0, 9.0, com.mg4.routeplanner.route.RoadMode.NORMAL)
+
+        val both = server.takeRequest().path!!
+        val highway = server.takeRequest().path!!
+        val normal = server.takeRequest().path!!
+        assertTrue(both, both.startsWith("/route/v1/car/8.0,47.0;9.0,48.0"))
+        assertTrue(both, "exclude" !in both)
+        assertTrue(highway, highway.startsWith("/route/v1/highway/8.0,47.0;9.0,48.0"))
+        assertTrue(normal, normal.startsWith("/route/v1/car/8.0,47.0;9.0,48.0"))
+        assertTrue(normal, normal.contains("exclude=motorway"))
+    }
+
+    @Test
+    fun `a 400 NoRoute body raises a typed routing exception`() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(400).setBody("""{"code":"NoRoute","message":"no route"}"""),
+        )
+        val error = runCatching { client.route(47.0, 8.0, 48.0, 9.0) }.exceptionOrNull()
+        assertTrue(error is OsrmRoutingException)
+        assertTrue((error as OsrmRoutingException).isModeFailure)
+    }
+
+    @Test
+    fun `a 502 stays a transport error, not a routing failure`() = runTest {
+        // NetClient retries 5xx once, so both attempts answer 502
+        server.enqueue(MockResponse().setResponseCode(502))
+        server.enqueue(MockResponse().setResponseCode(502))
+        val error = runCatching { client.route(47.0, 8.0, 48.0, 9.0) }.exceptionOrNull()
+        assertTrue(error !is OsrmRoutingException)
+        assertTrue(error is IllegalStateException)
+    }
+
+    @Test
+    fun `the capability probe maps profiles to supported modes`() = runTest {
+        server.enqueue(
+            MockResponse().setBody("""{"profiles":{"car":{"exclude":["motorway"]},"highway":{}}}"""),
+        )
+        assertEquals(
+            setOf(
+                com.mg4.routeplanner.route.RoadMode.BOTH,
+                com.mg4.routeplanner.route.RoadMode.HIGHWAY,
+                com.mg4.routeplanner.route.RoadMode.NORMAL,
+            ),
+            client.supportedModes(),
+        )
+    }
+
+    @Test
+    fun `a partial capability answer serves only what it lists`() = runTest {
+        server.enqueue(MockResponse().setBody("""{"profiles":{"car":{"exclude":[]}}}"""))
+        assertEquals(setOf(com.mg4.routeplanner.route.RoadMode.BOTH), client.supportedModes())
+    }
+
+    @Test
+    fun `a missing capability endpoint means both only`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(404))
+        assertEquals(setOf(com.mg4.routeplanner.route.RoadMode.BOTH), client.supportedModes())
+    }
 }
 
 /** counts acquisitions so tests can assert that route/table traverse the limiter */

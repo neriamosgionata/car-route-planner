@@ -4,6 +4,7 @@ import com.mg4.routeplanner.data.Calibration
 import com.mg4.routeplanner.data.GeoTools
 import com.mg4.routeplanner.data.net.OcmClient
 import com.mg4.routeplanner.data.net.OsrmRoute
+import com.mg4.routeplanner.data.net.OsrmRoutingException
 import com.mg4.routeplanner.data.net.WeatherResponse
 import com.mg4.routeplanner.obd.ObdState
 import com.mg4.routeplanner.route.ChargingStop
@@ -86,17 +87,30 @@ class FakeRouteFetcher(
     private val stepDistanceScale: Double = 1.0,
 ) : RouteFetcher {
     val calls = mutableListOf<String>()
+    /** the mode each recorded call carried, parallel to [calls] */
+    val modes = mutableListOf<com.mg4.routeplanner.route.RoadMode>()
     /** every route returned, in fetch order (lets tests rebuild the profile) */
     val routes = mutableListOf<OsrmRoute>()
 
     /** routes matching this predicate throw — the stage-2 failure fixture */
     var failWhen: ((Double, Double, Double, Double) -> Boolean)? = null
 
+    /** modes that answer NoRoute — the road-mode fallback fixture */
+    var failModes: Set<com.mg4.routeplanner.route.RoadMode> = emptySet()
+
     /** invoked with the 1-based call number after each call is recorded */
     var onCall: ((Int) -> Unit)? = null
 
-    override suspend fun route(startLat: Double, startLon: Double, endLat: Double, endLon: Double): OsrmRoute {
+    override suspend fun route(
+        startLat: Double,
+        startLon: Double,
+        endLat: Double,
+        endLon: Double,
+        mode: com.mg4.routeplanner.route.RoadMode,
+    ): OsrmRoute {
         calls += String.format(Locale.US, "%.4f,%.4f->%.4f,%.4f", startLat, startLon, endLat, endLon)
+        modes += mode
+        if (mode in failModes) throw OsrmRoutingException("NoRoute")
         onCall?.invoke(calls.size)
         failWhen?.let { if (it(startLat, startLon, endLat, endLon)) throw IllegalStateException("route unavailable") }
         val distKm = GeoTools.distanceKm(startLat, startLon, endLat, endLon)
@@ -153,6 +167,9 @@ class FakeMatrixFetcher(
 
     val calls = mutableListOf<TableCall>()
 
+    /** the mode each recorded call carried, parallel to [calls] */
+    val modes = mutableListOf<com.mg4.routeplanner.route.RoadMode>()
+
     /** set to simulate a table outage (the planner must fall back to stage 1) */
     var failWith: Exception? = null
 
@@ -162,8 +179,10 @@ class FakeMatrixFetcher(
     override suspend fun table(
         sources: List<Pair<Double, Double>>,
         destinations: List<Pair<Double, Double>>,
+        mode: com.mg4.routeplanner.route.RoadMode,
     ): OsrmMatrix {
         calls += TableCall(sources, destinations)
+        modes += mode
         failWith?.let { throw it }
         fun pair(s: Pair<Double, Double>, d: Pair<Double, Double>): Pair<Double, Double> {
             override?.invoke(s.first, s.second, d.first, d.second)?.let { return it }
@@ -175,6 +194,18 @@ class FakeMatrixFetcher(
             durationsSec = sources.map { s -> destinations.map { d -> pair(s, d).second } },
             distancesM = sources.map { s -> destinations.map { d -> pair(s, d).first } },
         )
+    }
+}
+
+/** RoadModeSupport fake pinned to a fixed set. */
+class FakeRoadModeSupport(
+    private val modes: Set<com.mg4.routeplanner.route.RoadMode> =
+        com.mg4.routeplanner.route.RoadMode.entries.toSet(),
+) : com.mg4.routeplanner.route.RoadModeSupport {
+    var probes = 0
+    override suspend fun supportedModes(): Set<com.mg4.routeplanner.route.RoadMode> {
+        probes++
+        return modes
     }
 }
 

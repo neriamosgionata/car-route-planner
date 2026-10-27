@@ -410,6 +410,8 @@ class ObdService : Service() {
                     weatherClient = WeatherClient(net),
                     ocm = ChargerSourcing.create(this@ObdService, net),
                     label = "replan",
+                    // a plan that fell back to Both re-plans with Both for the trip (R14)
+                    roadMode = capturedPlan.usedRoadMode,
                 )
                 planner.setLiveConsumptionFactor(factor)
                 planner.setBatteryTempC(ObdState.livePackTempC())

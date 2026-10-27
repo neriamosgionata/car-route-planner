@@ -58,7 +58,14 @@ class PlanTiming(private val nowMs: () -> Long) {
      * `plan-timing tag=<tag> total=<n>ms <stage>=<n>ms… unattributed=<n>ms ocm=<n>`.
      * Nested entries carry a `*` suffix and are subsets of their parent stage.
      */
-    fun summary(tag: String, endMs: Long = nowMs(), ocmCalls: Int = 0): String {
+    fun summary(
+        tag: String,
+        endMs: Long = nowMs(),
+        ocmCalls: Int = 0,
+        road: String? = null,
+        used: String? = null,
+        fallback: Int = 0,
+    ): String {
         rendered?.let { return it }
         close(endMs)
         val total = (endMs - startMs).coerceAtLeast(0L)
@@ -67,7 +74,13 @@ class PlanTiming(private val nowMs: () -> Long) {
         val topLevel = stages.entries.joinToString(" ") { (stage, ms) -> "$stage=${ms}ms" }
         val nestedBody = nested.entries.joinToString(" ") { (stage, ms) -> "$stage*=${ms}ms" }
         val body = listOf(topLevel, nestedBody).filter { it.isNotEmpty() }.joinToString(" ")
-        return "plan-timing tag=$tag total=${total}ms $body unattributed=${unattributed}ms ocm=$ocmCalls"
+        val roadBody = listOfNotNull(
+            road?.let { "road=$it" },
+            used?.let { "used=$it" },
+            "fallback=$fallback".takeIf { fallback > 0 },
+        ).joinToString(" ")
+        val tail = listOf(body, roadBody).filter { it.isNotEmpty() }.joinToString(" ")
+        return "plan-timing tag=$tag total=${total}ms $tail unattributed=${unattributed}ms ocm=$ocmCalls"
             .also { rendered = it }
     }
 

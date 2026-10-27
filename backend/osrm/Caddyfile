@@ -1,0 +1,32 @@
+:80 {
+	# Capability probe: which profiles this gateway serves (R11/KTD5).
+	# Normal is the stock car profile with request-time ?exclude=motorway,
+	# so it needs no OSRM instance of its own.
+	handle /profiles {
+		respond `{"profiles":{"car":{"exclude":["motorway"]},"highway":{}}}` 200
+	}
+
+	# Highway profile instance (handle_path strips the gateway prefix;
+	# the rewrite restores the stock /route/v1/car shape OSRM expects).
+	handle_path /route/v1/highway/* {
+		rewrite * /route/v1/car{uri}
+		reverse_proxy osrm-highway:5000
+	}
+	handle_path /table/v1/highway/* {
+		rewrite * /table/v1/car{uri}
+		reverse_proxy osrm-highway:5000
+	}
+
+	# Stock car profile (Both, and Normal with ?exclude=motorway).
+	handle_path /route/v1/car/* {
+		reverse_proxy osrm-car:5000
+	}
+	handle_path /table/v1/car/* {
+		reverse_proxy osrm-car:5000
+	}
+
+	# Unknown profile paths must not silently serve the default (R11).
+	handle {
+		respond `{"code":"InvalidProfile","message":"unknown routing profile"}` 404
+	}
+}
