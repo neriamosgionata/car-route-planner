@@ -156,11 +156,23 @@ class PlanViewModel(app: Application) : AndroidViewModel(app) {
      *  The UI polls RouteState.navigating (car app can also flip it). */
     fun startNavigation() {
         RouteState.navigating = true
+        RouteState.navReplanStatus = "idle"
+        // GPS tracking is permission-gated; denied means the OBD arrow path
+        if (hasFineLocation()) {
+            com.mg4.routeplanner.location.NavLocationService.start(getApplication())
+        }
     }
 
     fun stopNavigation() {
         RouteState.navigating = false
+        com.mg4.routeplanner.location.NavLocationService.stop(getApplication())
     }
+
+    private fun hasFineLocation(): Boolean =
+        androidx.core.content.ContextCompat.checkSelfPermission(
+            getApplication(),
+            android.Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
     fun plan() {
         val s = _state.value

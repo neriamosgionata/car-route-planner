@@ -60,6 +60,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.maplibre)
+    implementation(libs.play.services.location)
     implementation(libs.room.runtime)
     ksp(libs.room.compiler)
     debugImplementation(libs.compose.tooling)

@@ -37,4 +37,23 @@ object RouteState {
     /** selected road mode (Both/Highway/Normal); read by plans and re-plans */
     @Volatile
     var roadMode: RoadMode = RoadMode.BOTH
+
+    /** latest navigation GPS fix (NaN when never received) */
+    @Volatile
+    var navLat: Double = Double.NaN
+
+    @Volatile
+    var navLon: Double = Double.NaN
+
+    /** fix accuracy in meters, as reported by the provider */
+    @Volatile
+    var navAccuracyM: Float = Float.MAX_VALUE
+
+    /** fix wall-clock time in ms; staleness is judged against this */
+    @Volatile
+    var navFixTimeMs: Long = 0L
+
+    /** re-plan status for the driving card: idle, active, failed-<reason> */
+    @Volatile
+    var navReplanStatus: String = "idle"
 }
